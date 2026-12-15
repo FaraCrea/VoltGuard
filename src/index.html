@@ -262,6 +262,9 @@
           <button onclick="switchTab('log')" id="tab-btn-log" class="px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition">
             Log Aktivitas
           </button>
+          <button onclick="switchTab('diag')" id="tab-btn-diag" class="px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition">
+            Diagnostik
+          </button>
         </div>
 
         <span class="text-[11px] text-slate-400">Berjalan di System Tray Windows</span>
@@ -412,6 +415,50 @@
           <span class="text-[11px] text-slate-400">80 kejadian terakhir sejak app dibuka</span>
         </div>
         <div id="activity-list" class="space-y-1 max-h-80 overflow-y-auto font-mono text-[11px]"></div>
+      </div>
+
+      <div id="panel-diag" class="hidden bg-white rounded-2xl p-5 border border-slate-200/70 shadow-card space-y-4">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <h3 class="text-sm font-semibold text-slate-900">Diagnostik koneksi plug</h3>
+          <span id="diag-mock-badge" class="hidden text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">MODE SIMULASI</span>
+        </div>
+
+        <div id="diag-summary" class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]"></div>
+
+        <div class="flex flex-wrap gap-2">
+          <button onclick="diagRun('tcp')" class="diag-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800">Tes koneksi</button>
+          <button onclick="diagRun('query')" class="diag-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800">Query status</button>
+          <button onclick="diagRun('on')" class="diag-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-800">Kirim ON</button>
+          <button onclick="diagRun('off')" class="diag-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-800">Kirim OFF</button>
+          <button onclick="diagRun('versions')" class="diag-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800">Coba semua versi protokol</button>
+        </div>
+
+        <div id="diag-result" class="hidden rounded-xl border border-slate-200 p-3 space-y-2">
+          <div id="diag-result-title" class="text-xs font-semibold"></div>
+          <ol id="diag-steps" class="list-decimal ml-5 space-y-0.5 font-mono text-[11px] text-slate-700 break-all"></ol>
+          <pre id="diag-dps" class="hidden bg-slate-50 rounded-lg p-2 font-mono text-[11px] text-slate-700 whitespace-pre-wrap break-all"></pre>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <h4 class="text-xs font-semibold text-slate-900">Log langsung</h4>
+            <div class="flex items-center gap-2">
+              <select id="log-level" onchange="renderLiveLog()" class="text-[11px] border border-slate-200 rounded-lg px-2 py-1 bg-white">
+                <option value="TRACE">Semua</option>
+                <option value="DEBUG" selected>Debug ke atas</option>
+                <option value="INFO">Info ke atas</option>
+                <option value="WARN">Peringatan &amp; error</option>
+                <option value="ERROR">Error saja</option>
+              </select>
+              <label class="flex items-center gap-1 text-[11px] text-slate-600"><input id="log-autoscroll" type="checkbox" checked> Ikuti</label>
+              <button onclick="copyLog()" class="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 hover:bg-slate-200">Salin</button>
+              <button onclick="exportLog()" class="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 hover:bg-slate-200">Ekspor log</button>
+              <button onclick="openLogFolder()" class="px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 hover:bg-slate-200">Buka folder</button>
+            </div>
+          </div>
+          <div id="live-log" class="h-72 overflow-y-auto bg-slate-950 text-slate-200 rounded-xl p-2 font-mono text-[10.5px] leading-relaxed break-all"></div>
+          <p class="text-[10.5px] text-slate-400">Local Key tidak pernah dicatat. Frame TX/RX ditampilkan dalam hex penuh beserta payload hasil dekripsi.</p>
+        </div>
       </div>
 
     </main>

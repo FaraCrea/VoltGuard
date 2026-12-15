@@ -21,13 +21,26 @@ pub struct TuyaDevice {
     pub dps_switch: u8,
     #[serde(default)]
     pub kind: String, // "plug" | "lamp"
+    /// Alasan local_key tidak bisa dibaca dari config (mis. DPAPI gagal).
+    /// Tidak disimpan; dipakai untuk pesan error yang jelas.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub key_error: Option<String>,
+    /// Nilai mentah ("dpapi:…") yang gagal didekripsi, disimpan ulang apa
+    /// adanya supaya key lama tidak tertimpa string kosong.
+    #[serde(skip)]
+    pub stored_key: Option<String>,
 }
+
+/// ID device simulasi (`--mock-tuya`); tidak pernah ditulis ke config.
+pub const MOCK_DEVICE_ID: &str = "mock-plug";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CloudConfig {
     pub access_id: String,
     pub access_secret: String,
     pub region: String, // "cn" | "us" | "eu" | "in"
+    #[serde(skip)]
+    pub stored_secret: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -124,15 +137,15 @@ mod dpapi {
         }
     }
 
-    pub fn unprotect(stored: &str) -> String {
+    pub fn unprotect(stored: &str) -> Result<String, String> {
         if let Some(plain) = stored.strip_prefix("plain:") {
-            return plain.to_string();
+            return Ok(plain.to_string());
         }
         let Some(b64) = stored.strip_prefix("dpapi:") else {
-            return stored.to_string();
+            return Ok(stored.to_string());
         };
         let Ok(bytes) = STANDARD.decode(b64) else {
-            return String::new();
+            return Err("isi dpapi: rusak (bukan base64)".into());
         };
         unsafe {
             let mut input = CRYPT_INTEGER_BLOB {
@@ -141,13 +154,15 @@ mod dpapi {
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
             let ok = CryptUnprotectData(&mut input, None, None, None, None, 0, &mut output);
-            if ok.is_err() {
-                return String::new();
+            if let Err(e) = ok {
+                return Err(format!(
+                    "dekripsi DPAPI gagal ({e}); config ini dibuat di akun/laptop Windows lain. Isi ulang Local Key atau impor ulang dari Cloud"
+                ));
             }
             let out_bytes =
                 std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
             let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-            String::from_utf8_lossy(&out_bytes).to_string()
+            String::from_utf8(out_bytes).map_err(|_| "hasil dekripsi DPAPI bukan teks".to_string())
         }
     }
 }
@@ -157,8 +172,11 @@ mod dpapi {
     pub fn protect(plaintext: &str) -> String {
         format!("plain:{plaintext}")
     }
-    pub fn unprotect(stored: &str) -> String {
-        stored.strip_prefix("plain:").unwrap_or(stored).to_string()
+    pub fn unprotect(stored: &str) -> Result<String, String> {
+        if stored.starts_with("dpapi:") {
+            return Err("key terenkripsi DPAPI hanya bisa dibaca di Windows yang menyimpannya".into());
+        }
+        Ok(stored.strip_prefix("plain:").unwrap_or(stored).to_string())
     }
 }
 
@@ -175,13 +193,50 @@ pub fn load_config() -> AppConfig {
             return AppConfig::default();
         }
     };
+    decode_secrets(&mut cfg);
+    migrate(&mut cfg);
+    cfg
+}
+
+/// Buka local_key / access_secret (format `plain:` atau `dpapi:`). Kalau gagal,
+/// key dikosongkan di memori, alasan disimpan di `key_error`, dan nilai mentah
+/// disimpan supaya tidak tertimpa saat config ditulis ulang.
+fn decode_secrets(cfg: &mut AppConfig) {
     for d in cfg.devices.iter_mut() {
-        d.local_key = dpapi::unprotect(&d.local_key);
+        match dpapi::unprotect(&d.local_key) {
+            Ok(k) => {
+                d.local_key = k;
+                d.key_error = None;
+            }
+            Err(e) => {
+                log::error!("Local Key {} tidak terbaca: {e}", d.name);
+                d.stored_key = Some(std::mem::take(&mut d.local_key));
+                d.key_error = Some(e);
+            }
+        }
     }
     if let Some(c) = cfg.cloud.as_mut() {
-        c.access_secret = dpapi::unprotect(&c.access_secret);
+        if let Err(e) = dpapi::unprotect(&c.access_secret).map(|s| c.access_secret = s) {
+            log::error!("Access Secret Cloud tidak terbaca: {e}");
+            c.stored_secret = Some(std::mem::take(&mut c.access_secret));
+        }
     }
-    cfg
+}
+
+/// Rapikan config lama tanpa mengubah formatnya: buang device ganda
+/// (device_id sama) dan device simulasi yang tidak sengaja tersimpan.
+pub fn migrate(cfg: &mut AppConfig) {
+    let mut seen = std::collections::HashSet::new();
+    let before = cfg.devices.len();
+    cfg.devices.retain(|d| d.id != MOCK_DEVICE_ID && seen.insert(d.device_id.trim().to_string()));
+    if cfg.devices.len() != before {
+        log::warn!("{} entri device ganda/simulasi dibuang dari config", before - cfg.devices.len());
+    }
+    if let Some(active) = &cfg.active_device_id {
+        if !cfg.devices.iter().any(|d| &d.id == active) {
+            cfg.active_device_id = cfg.devices.first().map(|d| d.id.clone());
+        }
+    }
 }
 
 pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
@@ -189,11 +244,23 @@ pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
     fs::create_dir_all(&dir)?;
 
     let mut to_write = cfg.clone();
+    to_write.devices.retain(|d| d.id != MOCK_DEVICE_ID);
+    if to_write.active_device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+        to_write.active_device_id = to_write.devices.first().map(|d| d.id.clone());
+    }
     for d in to_write.devices.iter_mut() {
-        d.local_key = dpapi::protect(&d.local_key);
+        d.key_error = None;
+        d.local_key = match (&d.stored_key, d.local_key.is_empty()) {
+            // Key lama gagal dibaca dan belum diganti user: tulis ulang apa adanya.
+            (Some(raw), true) => raw.clone(),
+            _ => dpapi::protect(&d.local_key),
+        };
     }
     if let Some(c) = to_write.cloud.as_mut() {
-        c.access_secret = dpapi::protect(&c.access_secret);
+        c.access_secret = match (&c.stored_secret, c.access_secret.is_empty()) {
+            (Some(raw), true) => raw.clone(),
+            _ => dpapi::protect(&c.access_secret),
+        };
     }
 
     let json = serde_json::to_string_pretty(&to_write)?;
@@ -202,4 +269,53 @@ pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
     let tmp = config_path().with_extension("json.tmp");
     fs::write(&tmp, json)?;
     fs::rename(tmp, config_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, device_id: &str, key: &str) -> TuyaDevice {
+        TuyaDevice { id: id.into(), device_id: device_id.into(), local_key: key.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn plain_prefix_is_read() {
+        let mut cfg = AppConfig { devices: vec![dev("a", "x", "plain:0123456789abcdef")], ..Default::default() };
+        decode_secrets(&mut cfg);
+        assert_eq!(cfg.devices[0].local_key, "0123456789abcdef");
+        assert!(cfg.devices[0].key_error.is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unreadable_dpapi_key_gives_error_and_is_preserved() {
+        let mut cfg = AppConfig { devices: vec![dev("a", "x", "dpapi:QUJD")], ..Default::default() };
+        decode_secrets(&mut cfg);
+        let d = &cfg.devices[0];
+        assert!(d.local_key.is_empty());
+        assert!(d.key_error.is_some());
+        assert_eq!(d.stored_key.as_deref(), Some("dpapi:QUJD"));
+    }
+
+    #[test]
+    fn duplicates_and_mock_are_dropped() {
+        let mut cfg = AppConfig {
+            devices: vec![dev("a", "x", ""), dev("b", " x ", ""), dev(MOCK_DEVICE_ID, "m", ""), dev("c", "y", "")],
+            active_device_id: Some("b".into()),
+            ..Default::default()
+        };
+        migrate(&mut cfg);
+        let ids: Vec<_> = cfg.devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c"]);
+        assert_eq!(cfg.active_device_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn old_config_without_new_fields_still_parses() {
+        let raw = r#"{"devices":[{"id":"1","name":"P","device_id":"d","local_key":"plain:k","ip":"1.2.3.4"}],"cloud":{"access_id":"a","access_secret":"plain:s","region":"sg"}}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.devices[0].protocol_version, "3.3");
+        assert_eq!(cfg.cooldown_secs, 60);
+    }
 }

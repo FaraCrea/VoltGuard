@@ -2,6 +2,8 @@ mod autostart;
 mod battery_monitor;
 mod config;
 mod devices;
+mod log_rotate;
+mod logging;
 mod power_events;
 mod scheduler;
 mod tray_manager;
@@ -151,10 +153,26 @@ fn persist_rediscovery(app: &tauri::AppHandle, device_id: &str, outcome: &device
 
 /// Kirim perintah ON/OFF dan catat hasilnya di runtime + log.
 async fn switch_device(app: &tauri::AppHandle, device_id: &str, target: bool, reason: &str, manual_override_mins: Option<u32>) -> Result<(), String> {
+    switch_device_traced(app, device_id, target, reason, manual_override_mins, None).await.map(|_| ())
+}
+
+async fn switch_device_traced(
+    app: &tauri::AppHandle,
+    device_id: &str,
+    target: bool,
+    reason: &str,
+    manual_override_mins: Option<u32>,
+    trace: Option<tuya::lan::Trace>,
+) -> Result<devices::Outcome, String> {
     let Some((device, cloud)) = device_and_cloud(app, device_id) else {
         return Err("device tidak ditemukan".into());
     };
-    let result = devices::set_switch(&device, target, cloud).await;
+    {
+        let state = app.state::<AppState>();
+        let mut runtime = state.runtime.lock().unwrap();
+        runtime.devices.entry(device_id.to_string()).or_default().last_attempt_at = Some(Instant::now());
+    }
+    let result = devices::set_switch(&device, target, cloud, trace).await;
     let onoff = if target { "ON" } else { "OFF" };
 
     let state = app.state::<AppState>();
@@ -164,6 +182,7 @@ async fn switch_device(app: &tauri::AppHandle, device_id: &str, target: bool, re
         Ok(outcome) => {
             entry.plug_on = Some(outcome.state.unwrap_or(target));
             entry.online = true;
+            entry.last_ok_at = Some(chrono::Local::now());
             entry.last_switch_at = Some(Instant::now());
             entry.last_failure_at = None;
             entry.last_error.clear();
@@ -193,7 +212,7 @@ async fn switch_device(app: &tauri::AppHandle, device_id: &str, target: bool, re
         Err(e) => log_activity(app, &device.name, format!("Gagal {onoff} ({reason}): {e}"), false),
     }
     emit_state(app);
-    result.map(|_| ())
+    result
 }
 
 async fn apply_decision(app: &tauri::AppHandle, device_id: &str, decision: Decision, reason: &str) {
@@ -210,7 +229,7 @@ async fn apply_decision(app: &tauri::AppHandle, device_id: &str, decision: Decis
 /// pengaturan "tahan manual" supaya tidak langsung dilawan.
 async fn sync_device(app: &tauri::AppHandle, device_id: &str) {
     let Some((device, cloud)) = device_and_cloud(app, device_id) else { return };
-    let result = devices::query_switch(&device, cloud).await;
+    let result = devices::query_switch(&device, cloud, None).await;
     let override_mins = app.state::<AppState>().config.lock().unwrap().override_minutes;
 
     let mut external_change: Option<bool> = None;
@@ -222,6 +241,7 @@ async fn sync_device(app: &tauri::AppHandle, device_id: &str) {
         match &result {
             Ok(outcome) => {
                 entry.online = true;
+                entry.last_ok_at = Some(chrono::Local::now());
                 entry.last_latency_ms = outcome.latency_ms;
                 entry.last_error.clear();
                 if entry.last_via.is_empty() {
@@ -548,6 +568,7 @@ fn resume_automation(app: tauri::AppHandle, device_id: String) -> Result<(), Str
     if let Some(r) = state.runtime.lock().unwrap().devices.get_mut(&device_id) {
         r.manual_override_until = None;
         r.last_switch_at = None;
+        r.last_attempt_at = None;
         r.last_failure_at = None;
     }
     emit_state(&app);
@@ -591,12 +612,14 @@ async fn cloud_import(app: tauri::AppHandle, access_id: String, access_secret: S
     {
         let state = app.state::<AppState>();
         let mut cfg = state.config.lock().unwrap();
-        cfg.cloud = Some(CloudConfig { access_id, access_secret, region });
+        cfg.cloud = Some(CloudConfig { access_id, access_secret, region, stored_secret: None });
 
         for cd in cloud_devices.iter().filter(|d| d.local_key.len() == 16) {
             let seen = lan.iter().find(|l| l.gw_id == cd.device_id);
             if let Some(existing) = cfg.devices.iter_mut().find(|d| d.device_id == cd.device_id) {
                 existing.local_key = cd.local_key.clone();
+                existing.key_error = None;
+                existing.stored_key = None;
                 if let Some(l) = seen {
                     existing.ip = l.ip.clone();
                     existing.protocol_version = l.version.clone();
@@ -618,6 +641,7 @@ async fn cloud_import(app: tauri::AppHandle, access_id: String, access_secret: S
                 protocol_version: l.version.clone(),
                 dps_switch: if lamp { 20 } else { 1 },
                 kind: if lamp { "lamp".into() } else { "plug".into() },
+                ..Default::default()
             };
             report.added.push(device.name.clone());
             new_ids.push(device.id.clone());
@@ -667,9 +691,223 @@ fn toggle_schedule_item(state: tauri::State<AppState>, id: u64) -> Result<(), St
     persist(&cfg)
 }
 
+
+// ───────────────────────────── Diagnostik ─────────────────────────────
+
+#[derive(Serialize)]
+struct DiagSummary {
+    device_name: String,
+    ip: String,
+    version: String,
+    key_ok: bool,
+    key_len: usize,
+    key_error: Option<String>,
+    active_connections: usize,
+    last_ok_at: Option<String>,
+    log_dir: String,
+    mock_mode: bool,
+}
+
+#[derive(Serialize, Default)]
+struct DiagResult {
+    ok: bool,
+    summary: String,
+    steps: Vec<String>,
+    latency_ms: Option<u64>,
+    dps: Option<serde_json::Value>,
+}
+
+fn diag_device(app: &tauri::AppHandle, device_id: &str) -> Result<(TuyaDevice, Option<CloudConfig>), String> {
+    device_and_cloud(app, device_id).ok_or_else(|| "device tidak ditemukan".to_string())
+}
+
+fn take_steps(trace: &tuya::lan::Trace) -> Vec<String> {
+    std::mem::take(&mut *trace.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[tauri::command]
+fn diag_summary(app: tauri::AppHandle, device_id: String) -> Result<DiagSummary, String> {
+    let (d, _) = diag_device(&app, &device_id)?;
+    let last_ok_at = app
+        .state::<AppState>()
+        .runtime
+        .lock()
+        .unwrap()
+        .devices
+        .get(&device_id)
+        .and_then(|r| r.last_ok_at)
+        .map(|t| t.format("%d-%m %H:%M:%S").to_string());
+    let key_len = d.local_key.trim().chars().count();
+    Ok(DiagSummary {
+        device_name: d.name.clone(),
+        ip: d.ip.clone(),
+        version: d.protocol_version.clone(),
+        key_ok: d.key_error.is_none() && key_len == 16,
+        key_len,
+        key_error: d.key_error.clone(),
+        active_connections: tuya::lan::active_connections(),
+        last_ok_at,
+        log_dir: logging::log_dir().display().to_string(),
+        mock_mode: d.id == config::MOCK_DEVICE_ID,
+    })
+}
+
+#[tauri::command]
+async fn diag_tcp(app: tauri::AppHandle, device_id: String) -> Result<DiagResult, String> {
+    let (d, _) = diag_device(&app, &device_id)?;
+    let trace = tuya::lan::Trace::default();
+    let t = trace.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        // Tes TCP tidak butuh key yang valid.
+        let key = if d.local_key.trim().len() == 16 { d.local_key.clone() } else { "0000000000000000".into() };
+        tuya::lan::LanDevice::new(&d.device_id, &key, &d.ip, &d.protocol_version)?.with_trace(t).tcp_probe()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(match res {
+        Ok(ms) => DiagResult { ok: true, summary: format!("Port 6668 terbuka, {ms} ms"), steps: take_steps(&trace), latency_ms: Some(ms), dps: None },
+        Err(e) => DiagResult { ok: false, summary: format!("[{}] {e}", e.code()), steps: take_steps(&trace), ..Default::default() },
+    })
+}
+
+#[tauri::command]
+async fn diag_query(app: tauri::AppHandle, device_id: String) -> Result<DiagResult, String> {
+    let (d, _) = diag_device(&app, &device_id)?;
+    let trace = tuya::lan::Trace::default();
+    let t = trace.clone();
+    let res = tokio::task::spawn_blocking(move || devices::make_lan(&d, &d.ip, &d.protocol_version, Some(t))?.query_status())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match res {
+        Ok(r) => DiagResult {
+            ok: true,
+            summary: format!("DP_QUERY sukses (balasan cmd {}), {} ms", r.reply_cmd, r.latency_ms),
+            steps: take_steps(&trace),
+            latency_ms: Some(r.latency_ms),
+            dps: Some(serde_json::Value::Object(r.dps)),
+        },
+        Err(e) => DiagResult { ok: false, summary: format!("[{}] {e}", e.code()), steps: take_steps(&trace), ..Default::default() },
+    })
+}
+
+/// Kirim ON/OFF lewat jalur yang sama dengan tombol utama (state UI ikut
+/// berubah), tapi dengan catatan langkah demi langkah.
+#[tauri::command]
+async fn diag_control(app: tauri::AppHandle, device_id: String, on: bool) -> Result<DiagResult, String> {
+    diag_device(&app, &device_id)?;
+    let mins = app.state::<AppState>().config.lock().unwrap().override_minutes;
+    let trace = tuya::lan::Trace::default();
+    let res = switch_device_traced(&app, &device_id, on, "Diagnostik", Some(mins), Some(trace.clone())).await;
+    let onoff = if on { "ON" } else { "OFF" };
+    Ok(match res {
+        Ok(o) => DiagResult {
+            ok: true,
+            summary: format!(
+                "{onoff} sukses via {}; state sekarang {}",
+                o.via.to_uppercase(),
+                match o.state { Some(true) => "ON", Some(false) => "OFF", None => "tidak dilaporkan" }
+            ),
+            steps: take_steps(&trace),
+            latency_ms: o.latency_ms,
+            dps: None,
+        },
+        Err(e) => DiagResult { ok: false, summary: e, steps: take_steps(&trace), ..Default::default() },
+    })
+}
+
+#[derive(Serialize)]
+struct VersionReport {
+    results: Vec<devices::VersionProbe>,
+    steps: Vec<String>,
+}
+
+#[tauri::command]
+async fn diag_versions(app: tauri::AppHandle, device_id: String) -> Result<VersionReport, String> {
+    let (d, _) = diag_device(&app, &device_id)?;
+    let trace = tuya::lan::Trace::default();
+    let results = devices::probe_versions(&d, trace.clone()).await;
+    Ok(VersionReport { results, steps: take_steps(&trace) })
+}
+
+#[tauri::command]
+fn get_logs(min_level: Option<String>) -> Vec<logging::UiLog> {
+    logging::recent(min_level.as_deref())
+}
+
+#[tauri::command]
+fn export_logs() -> Result<String, String> {
+    logging::export().map(|p| p.display().to_string()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_log_folder() -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let _ = std::fs::create_dir_all(logging::log_dir());
+    let app = logging_app().ok_or("app belum siap")?;
+    app.opener()
+        .open_path(logging::log_dir().display().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+static APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn logging_app() -> Option<&'static tauri::AppHandle> {
+    APP_HANDLE.get()
+}
+
+// ───────────────────────────── Mode simulasi ─────────────────────────────
+
+const MOCK_KEY: &str = "mockmockmockmock";
+
+/// `--mock-tuya` (atau env `VOLTGUARD_MOCK_TUYA=1`): jalankan plug palsu di
+/// 127.0.0.1 yang membalas persis seperti plug v3.3 asli, dan tambahkan
+/// device "Plug Simulasi" (tidak pernah disimpan ke config).
+fn mock_requested() -> bool {
+    std::env::args().any(|a| a == "--mock-tuya") || std::env::var("VOLTGUARD_MOCK_TUYA").is_ok_and(|v| v == "1")
+}
+
+fn start_mock(cfg: &mut AppConfig) {
+    let mut key = [0u8; 16];
+    key.copy_from_slice(MOCK_KEY.as_bytes());
+    let opts = tuya::mock::MockOptions::default();
+    let plug = tuya::mock::MockPlug::spawn("127.0.0.1:6668", "mock-device-id", key, opts)
+        .or_else(|_| tuya::mock::MockPlug::spawn("127.0.0.1:0", "mock-device-id", key, opts));
+    let plug = match plug {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("plug simulasi gagal dijalankan: {e}");
+            return;
+        }
+    };
+    let ip = format!("127.0.0.1:{}", plug.port());
+    tracing::warn!("MODE SIMULASI: plug palsu aktif di {ip}");
+    // Biarkan hidup selama app berjalan.
+    std::mem::forget(plug);
+    cfg.devices.retain(|d| d.id != config::MOCK_DEVICE_ID);
+    cfg.devices.insert(
+        0,
+        TuyaDevice {
+            id: config::MOCK_DEVICE_ID.into(),
+            name: "Plug Simulasi".into(),
+            device_id: "mock-device-id".into(),
+            local_key: MOCK_KEY.into(),
+            ip,
+            protocol_version: "3.3".into(),
+            dps_switch: 1,
+            kind: "plug".into(),
+            ..Default::default()
+        },
+    );
+    cfg.active_device_id = Some(config::MOCK_DEVICE_ID.into());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cfg = config::load_config();
+    logging::init();
+    let mut cfg = config::load_config();
+    if mock_requested() {
+        start_mock(&mut cfg);
+    }
     if cfg.autostart {
         if let Err(e) = autostart::set_enabled(true) {
             log::warn!("autostart gagal diaktifkan: {e}");
@@ -702,9 +940,19 @@ pub fn run() {
             add_schedule,
             delete_schedule,
             toggle_schedule_item,
+            diag_summary,
+            diag_tcp,
+            diag_query,
+            diag_control,
+            diag_versions,
+            get_logs,
+            export_logs,
+            open_log_folder,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            logging::attach_app(handle.clone());
+            let _ = APP_HANDLE.set(handle.clone());
             if autostart::launched_minimized() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();

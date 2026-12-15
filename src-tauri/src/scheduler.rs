@@ -17,6 +17,10 @@ pub struct DeviceRuntime {
     pub plug_on: Option<bool>,
     pub online: bool,
     pub last_switch_at: Option<Instant>,
+    /// Waktu perintah otomatis terakhir dicoba (sukses maupun gagal).
+    pub last_attempt_at: Option<Instant>,
+    /// Waktu terakhir plug membalas dengan sukses (perintah atau sync).
+    pub last_ok_at: Option<chrono::DateTime<chrono::Local>>,
     pub last_failure_at: Option<Instant>,
     pub last_sync_at: Option<Instant>,
     pub manual_override_until: Option<Instant>,
@@ -51,10 +55,10 @@ pub fn evaluate_battery_rule(cfg: &AppConfig, runtime: &DeviceRuntime, battery_p
     if !auto_active || override_is_active(runtime) || in_backoff(runtime) {
         return Decision::None;
     }
-    if let Some(last) = runtime.last_switch_at {
-        if last.elapsed().as_secs() < cfg.cooldown_secs as u64 {
-            return Decision::None;
-        }
+    // Maksimal satu perintah otomatis per cooldown, termasuk percobaan gagal.
+    let cooldown = Duration::from_secs(cfg.cooldown_secs as u64);
+    if [runtime.last_switch_at, runtime.last_attempt_at].iter().flatten().any(|t| t.elapsed() < cooldown) {
+        return Decision::None;
     }
     // Status belum diketahui → tetap kirim perintah (aman, idempoten).
     if battery_percent <= cfg.min_limit && runtime.plug_on != Some(true) {
@@ -139,6 +143,17 @@ mod tests {
     fn backoff_after_failure() {
         let rt = DeviceRuntime { last_failure_at: Some(Instant::now()), ..Default::default() };
         assert_eq!(evaluate_battery_rule(&cfg(), &rt, 10, true), Decision::None);
+    }
+
+    #[test]
+    fn failed_attempt_respects_cooldown() {
+        let c = AppConfig { cooldown_secs: 120, ..cfg() };
+        let rt = DeviceRuntime {
+            plug_on: Some(true),
+            last_attempt_at: Some(Instant::now() - Duration::from_secs(60)),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_battery_rule(&c, &rt, 95, true), Decision::None);
     }
 
     #[test]

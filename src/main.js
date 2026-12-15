@@ -23,9 +23,13 @@ let lastScan = [];
 function switchTab(tab) {
   const ACTIVE = 'px-4 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-900 shadow-sm transition flex items-center gap-1.5';
   const IDLE = 'px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5';
-  for (const t of ['battery', 'schedule', 'log']) {
+  for (const t of ['battery', 'schedule', 'log', 'diag']) {
     document.getElementById(`tab-btn-${t}`).className = t === tab ? ACTIVE : IDLE;
     document.getElementById(`panel-${t}`).classList.toggle('hidden', t !== tab);
+  }
+  if (tab === 'diag') {
+    loadDiagSummary();
+    loadLogs();
   }
 }
 
@@ -523,6 +527,148 @@ window.toggleScheduleMaster = toggleScheduleMaster;
 window.toggleScheduleItem = toggleScheduleItem;
 window.deleteScheduleItem = deleteScheduleItem;
 window.addSchedule = addSchedule;
+
+
+// ───────────────────────────── Diagnostik ─────────────────────────────
+
+const LEVELS = ['ERROR', 'WARN', 'INFO', 'DEBUG', 'TRACE'];
+let liveLogs = [];
+let diagBusy = false;
+
+function levelAllowed(level) {
+  const min = document.getElementById('log-level')?.value || 'DEBUG';
+  return LEVELS.indexOf(level) <= LEVELS.indexOf(min);
+}
+
+const LEVEL_CLASS = { ERROR: 'text-rose-400', WARN: 'text-amber-300', INFO: 'text-sky-300', DEBUG: 'text-slate-400', TRACE: 'text-slate-500' };
+
+function logLine(e) {
+  return `<div><span class="text-slate-500">${esc(e.time)}</span> <span class="${LEVEL_CLASS[e.level] || ''}">${esc(e.level.padEnd(5))}</span> <span class="text-slate-500">${esc(e.target)}</span> ${esc(e.message)}</div>`;
+}
+
+function renderLiveLog() {
+  const el = document.getElementById('live-log');
+  if (!el) return;
+  el.innerHTML = liveLogs.filter(e => levelAllowed(e.level)).slice(-800).map(logLine).join('');
+  if (document.getElementById('log-autoscroll')?.checked) el.scrollTop = el.scrollHeight;
+}
+
+async function loadLogs() {
+  liveLogs = await invoke('get_logs', { minLevel: null });
+  renderLiveLog();
+}
+
+function appendLog(e) {
+  liveLogs.push(e);
+  if (liveLogs.length > 2000) liveLogs.shift();
+  const el = document.getElementById('live-log');
+  if (!el || document.getElementById('panel-diag').classList.contains('hidden') || !levelAllowed(e.level)) return;
+  el.insertAdjacentHTML('beforeend', logLine(e));
+  while (el.childElementCount > 800) el.firstElementChild.remove();
+  if (document.getElementById('log-autoscroll')?.checked) el.scrollTop = el.scrollHeight;
+}
+
+async function copyLog() {
+  const text = liveLogs.filter(e => levelAllowed(e.level)).map(e => `${e.time} ${e.level} ${e.target} ${e.message}`).join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`${text.split('\n').length} baris log disalin`);
+  } catch (err) {
+    showToast(`Gagal menyalin: ${err}`, true);
+  }
+}
+
+async function exportLog() {
+  try {
+    const path = await invoke('export_logs');
+    showToast(`Log diekspor ke ${path}`);
+  } catch (err) {
+    showToast(`Ekspor gagal: ${err}`, true);
+  }
+}
+
+async function openLogFolder() {
+  try {
+    await invoke('open_log_folder');
+  } catch (err) {
+    showToast(`Tidak bisa membuka folder: ${err}`, true);
+  }
+}
+
+function summaryCell(label, value, tone = '') {
+  return `<div class="rounded-lg bg-slate-50 px-2.5 py-1.5"><div class="text-slate-400">${esc(label)}</div><div class="font-semibold ${tone}">${esc(value)}</div></div>`;
+}
+
+async function loadDiagSummary() {
+  const id = primaryDeviceId();
+  const box = document.getElementById('diag-summary');
+  if (!id) {
+    box.innerHTML = '<div class="col-span-3 text-slate-500">Belum ada device. Tambahkan lewat tombol ⚙.</div>';
+    return;
+  }
+  try {
+    const s = await invoke('diag_summary', { deviceId: id });
+    document.getElementById('diag-mock-badge').classList.toggle('hidden', !s.mock_mode);
+    box.innerHTML = [
+      summaryCell('Device', s.device_name),
+      summaryCell('IP', s.ip),
+      summaryCell('Versi', s.version),
+      summaryCell('Local Key terbaca', s.key_ok ? `Ya (${s.key_len} karakter)` : `Tidak (${s.key_len} karakter)`, s.key_ok ? 'text-emerald-700' : 'text-rose-700'),
+      summaryCell('Koneksi aktif', s.active_connections),
+      summaryCell('Sukses terakhir', s.last_ok_at || 'belum ada'),
+    ].join('') + (s.key_error ? `<div class="col-span-2 sm:col-span-3 text-rose-700">${esc(s.key_error)}</div>` : '');
+  } catch (err) {
+    box.innerHTML = `<div class="col-span-3 text-rose-700">${esc(err)}</div>`;
+  }
+}
+
+function showDiagResult(ok, title, steps, dps) {
+  document.getElementById('diag-result').classList.remove('hidden');
+  const t = document.getElementById('diag-result-title');
+  t.textContent = title;
+  t.className = `text-xs font-semibold ${ok === null ? 'text-slate-600' : ok ? 'text-emerald-700' : 'text-rose-700'}`;
+  document.getElementById('diag-steps').innerHTML = (steps || []).map(s => `<li>${esc(s)}</li>`).join('');
+  const pre = document.getElementById('diag-dps');
+  pre.classList.toggle('hidden', !dps);
+  pre.textContent = dps ? JSON.stringify(dps, null, 2) : '';
+}
+
+async function diagRun(kind) {
+  const id = primaryDeviceId();
+  if (!id) return showToast('Belum ada device', true);
+  if (diagBusy) return;
+  diagBusy = true;
+  document.querySelectorAll('.diag-btn').forEach(b => b.disabled = true);
+  const labels = { tcp: 'Tes koneksi', query: 'Query status', on: 'Kirim ON', off: 'Kirim OFF', versions: 'Coba semua versi' };
+  showDiagResult(null, `${labels[kind]}: berjalan…`, [], null);
+  try {
+    if (kind === 'versions') {
+      const r = await invoke('diag_versions', { deviceId: id });
+      const lines = r.results.map(v => `v${v.version}: ${v.ok ? 'OK' : 'tidak'} - ${v.detail}`);
+      showDiagResult(r.results.some(v => v.ok), 'Hasil per versi protokol', [...r.steps, ...lines], null);
+    } else {
+      const cmd = { tcp: 'diag_tcp', query: 'diag_query', on: 'diag_control', off: 'diag_control' }[kind];
+      const args = { deviceId: id };
+      if (kind === 'on' || kind === 'off') args.on = kind === 'on';
+      const r = await invoke(cmd, args);
+      showDiagResult(r.ok, `${labels[kind]}: ${r.summary}`, r.steps, r.dps);
+    }
+  } catch (err) {
+    showDiagResult(false, `${labels[kind]} gagal: ${err}`, [], null);
+  } finally {
+    diagBusy = false;
+    document.querySelectorAll('.diag-btn').forEach(b => b.disabled = false);
+    loadDiagSummary();
+  }
+}
+
+window.diagRun = diagRun;
+window.renderLiveLog = renderLiveLog;
+window.copyLog = copyLog;
+window.exportLog = exportLog;
+window.openLogFolder = openLogFolder;
+
+listen('voltguard-log', (event) => appendLog(event.payload));
 
 listen('voltguard-state', (event) => {
   state = event.payload;

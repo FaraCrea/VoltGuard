@@ -109,6 +109,35 @@ Installer (NSIS/MSI) ada di `src-tauri/target/release/bundle/`.
 | `power_events.rs` | Hook `WM_POWERBROADCAST` (Sleep/Shutdown) |
 | `tray_manager.rs` | System tray icon & menu |
 | `config.rs` | Load/save config JSON + enkripsi DPAPI |
+| `tuya/mock.rs` | Plug palsu v3.3 untuk tes dan mode `--mock-tuya` |
+| `logging.rs`, `log_rotate.rs` | Log file bergilir + log langsung ke UI |
+
+## Diagnostik dan log
+
+Tab **Diagnostik** berisi ringkasan (IP, versi, Local Key terbaca atau tidak
+beserta panjangnya, koneksi aktif, sukses terakhir), tombol **Tes koneksi**,
+**Query status**, **Kirim ON/OFF**, **Coba semua versi protokol**, dan log
+langsung dengan filter level, Salin, Ekspor log, Buka folder.
+
+- File log: `%APPDATA%\VoltGuard\logs\voltguard.log` (maks 5 file × 2 MB).
+- Level log bisa diatur lewat env `VOLTGUARD_LOG`, contoh `VOLTGUARD_LOG=trace`.
+- Setiap frame TX/RX dicatat dalam hex penuh, cmd, seq, retcode, hasil CRC,
+  payload hasil dekripsi, dan alasan kalau frame ditolak.
+- Local Key **tidak pernah** dicatat, hanya `ab…yz (16 karakter)`.
+
+Kode error LAN yang muncul di toast/log: `connection_refused`, `connect_timeout`,
+`reply_timeout`, `network`, `bad_crc`, `bad_key`, `closed_early`,
+`device_error`, `unrecognized_reply`, `invalid_key`, `unsupported_version`.
+
+### Mode simulasi (tanpa plug asli)
+
+```powershell
+$env:VOLTGUARD_MOCK_TUYA=1; npm run tauri dev
+```
+
+Aplikasi menambah perangkat sementara "Plug Simulasi" di 127.0.0.1 yang
+meniru plug v3.3 (balasan cmd 8 dengan seq 0, frame dipecah 2 paket TCP).
+Perangkat ini tidak disimpan ke config.
 
 ## Troubleshooting LAN
 
@@ -117,7 +146,5 @@ benar:
 - Pastikan smart plug & laptop di jaringan WiFi yang sama (bukan guest network).
 - Device harus pakai protokol **v3.3** — kalau default-nya v3.4, LAN belum
   didukung, pakai jalur Cloud (isi Access ID/Secret).
-- Kalau koneksi TCP port 6668 jalan tapi kontrol ON/OFF gak ngaruh ke
-  device fisik, kemungkinan ada mismatch di format paket (lihat
-  `tuya/lan.rs`) — laporkan biar diperbaiki iteratif, nanti dicocokkan ke
-  behavior device asli.
+- Kalau kontrol ON/OFF gagal, buka tab Diagnostik → Kirim ON, lalu
+  **Ekspor log** dan kirim file-nya. Isinya sudah aman (tanpa Local Key).

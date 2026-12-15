@@ -24,6 +24,31 @@ pub const CMD_HEART_BEAT: u32 = 9;
 pub const CMD_DP_QUERY: u32 = 10;
 pub const CMD_CONTROL_NEW: u32 = 13;
 
+/// Nama perintah untuk log & panel Diagnostik.
+pub fn cmd_name(cmd: u32) -> &'static str {
+    match cmd {
+        3 => "SESS_KEY_NEG_START",
+        4 => "SESS_KEY_NEG_RESP",
+        5 => "SESS_KEY_NEG_FINISH",
+        CMD_CONTROL => "CONTROL",
+        CMD_STATUS => "STATUS",
+        CMD_HEART_BEAT => "HEART_BEAT",
+        CMD_DP_QUERY => "DP_QUERY",
+        CMD_CONTROL_NEW => "CONTROL_NEW",
+        16 => "DP_QUERY_NEW",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Hex penuh (huruf kecil, tanpa spasi) untuk log protokol.
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 /// CRC32 IEEE (sama dengan zlib.crc32 / binascii.crc32 yang dipakai Tuya).
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -46,6 +71,8 @@ pub struct Frame {
     /// Payload setelah return code & header versi dibuang. Bisa kosong,
     /// JSON polos, atau ciphertext AES-ECB.
     pub body: Vec<u8>,
+    /// Byte frame utuh seperti diterima (untuk log hex).
+    pub raw: Vec<u8>,
 }
 
 /// Bungkus `body` (sudah terenkripsi/siap kirim) jadi satu frame 55AA.
@@ -99,10 +126,10 @@ pub fn split_payload(payload: &[u8]) -> (Option<u32>, Vec<u8>) {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// CRC tidak cocok (paket rusak); frame dilewati.
-    BadCrc,
+    /// CRC tidak cocok (paket rusak); frame dilewati. Berisi byte mentah.
+    BadCrc(Vec<u8>),
     /// Suffix salah / panjang tidak masuk akal; buffer di-resync.
-    Malformed,
+    Malformed(&'static str),
 }
 
 /// Penampung byte stream TCP. Device bisa mengirim beberapa frame dalam satu
@@ -144,7 +171,7 @@ impl FrameReader {
         let length = be_u32(&self.buf[12..16]) as usize;
         if !(TRAILER_LEN..=MAX_FRAME_LEN).contains(&length) {
             self.buf.drain(..4);
-            return Some(Err(DecodeError::Malformed));
+            return Some(Err(DecodeError::Malformed("panjang frame tidak masuk akal")));
         }
         let total = HEADER_LEN + length;
         if self.buf.len() < total {
@@ -152,11 +179,11 @@ impl FrameReader {
         }
         let frame_bytes: Vec<u8> = self.buf.drain(..total).collect();
         if frame_bytes[total - 4..] != SUFFIX {
-            return Some(Err(DecodeError::Malformed));
+            return Some(Err(DecodeError::Malformed("suffix 0000aa55 tidak ditemukan")));
         }
         let crc_expected = be_u32(&frame_bytes[total - 8..total - 4]);
         if crc32(&frame_bytes[..total - 8]) != crc_expected {
-            return Some(Err(DecodeError::BadCrc));
+            return Some(Err(DecodeError::BadCrc(frame_bytes)));
         }
         let (retcode, body) = split_payload(&frame_bytes[HEADER_LEN..total - 8]);
         Some(Ok(Frame {
@@ -164,6 +191,7 @@ impl FrameReader {
             cmd: be_u32(&frame_bytes[8..12]),
             retcode,
             body,
+            raw: frame_bytes,
         }))
     }
 }
@@ -269,7 +297,7 @@ mod tests {
         pkt[n - 6] ^= 0xFF;
         let mut r = FrameReader::new();
         r.push(&pkt);
-        assert_eq!(r.next_frame().unwrap(), Err(DecodeError::BadCrc));
+        assert!(matches!(r.next_frame().unwrap(), Err(DecodeError::BadCrc(_))));
     }
 
     #[test]
@@ -279,6 +307,37 @@ mod tests {
         r.push(&pkt);
         let f = r.next_frame().unwrap().unwrap();
         assert_eq!(f.body, br#"{"dps":{"1":true}}"#);
+    }
+
+    /// Regresi dari log proxy: header persis `000055aa 00000000 00000008
+    /// 0000005b 00000000 332e33 00..` (seq 0, cmd 8, len 91, retcode 0).
+    #[test]
+    fn field_capture_header_seq0_cmd8_len91() {
+        let mut body = version_header("3.3");
+        body.extend_from_slice(&[0x5Cu8; 64]);
+        let pkt = device_frame(0, CMD_STATUS, 0, &body);
+        assert_eq!(
+            hex(&pkt[..35]),
+            "000055aa00000000000000080000005b00000000332e33000000000000000000000000"
+        );
+        let mut r = FrameReader::new();
+        r.push(&pkt);
+        let f = r.next_frame().unwrap().unwrap();
+        assert_eq!((f.seq, f.cmd, f.retcode, f.body.len()), (0, CMD_STATUS, Some(0), 64));
+        assert_eq!(f.raw, pkt);
+    }
+
+    #[test]
+    fn heartbeat_between_ack_and_status() {
+        let mut data = device_frame(4, CMD_CONTROL, 0, &[]);
+        data.extend_from_slice(&device_frame(0, CMD_HEART_BEAT, 0, &[]));
+        let mut sb = version_header("3.3");
+        sb.extend_from_slice(&[1u8; 16]);
+        data.extend_from_slice(&device_frame(0, CMD_STATUS, 0, &sb));
+        let mut r = FrameReader::new();
+        r.push(&data);
+        let cmds: Vec<u32> = std::iter::from_fn(|| r.next_frame()).map(|f| f.unwrap().cmd).collect();
+        assert_eq!(cmds, vec![CMD_CONTROL, CMD_HEART_BEAT, CMD_STATUS]);
     }
 
     #[test]
