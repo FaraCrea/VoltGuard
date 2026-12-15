@@ -1,42 +1,75 @@
-//! Dengarkan event power Windows (Sleep/Hibernate/Shutdown) lewat window
-//! tersembunyi + WM_POWERBROADCAST, sesuai spek D di prompt proyek.
-//! Hanya aktif di Windows; di platform lain `start_listener` jadi no-op.
+//! Event power Windows (Sleep/Hibernate/Shutdown/Resume) lewat window
+//! tersembunyi + WM_POWERBROADCAST / WM_QUERYENDSESSION.
+//!
+//! Untuk Sleep & Shutdown, window procedure MENUNGGU (maks ~4 detik) sampai
+//! perintah OFF ke plug selesai. Versi lama hanya mengirim event lalu
+//! langsung kembali, sehingga Windows sering sudah tidur sebelum perintah
+//! jaringan sempat terkirim.
+
+use std::sync::mpsc::SyncSender;
+#[cfg(not(windows))]
+use std::sync::mpsc::Sender;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerEvent {
+    Suspend,
+    ShuttingDown,
+    Resumed,
+}
+
+/// Event + kanal "selesai" (diisi untuk event yang harus ditunggu).
+pub type PowerMsg = (PowerEvent, Option<SyncSender<()>>);
 
 #[cfg(windows)]
 mod win {
+    use super::{PowerEvent, PowerMsg};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{sync_channel, Sender};
     use std::sync::OnceLock;
-    use std::sync::mpsc::Sender;
+    use std::time::Duration;
     use windows::core::w;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage,
-        RegisterClassW, TranslateMessage, CW_USEDEFAULT, MSG, WM_DESTROY, WM_ENDSESSION,
-        WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostQuitMessage, RegisterClassW,
+        TranslateMessage, CW_USEDEFAULT, MSG, WM_DESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW,
     };
 
-    pub static SUSPEND_TX: OnceLock<Sender<PowerEvent>> = OnceLock::new();
+    const PBT_APMSUSPEND: usize = 0x4;
+    const PBT_APMRESUMESUSPEND: usize = 0x7;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
+    const WAIT_LIMIT: Duration = Duration::from_secs(4);
 
-    #[derive(Debug, Clone, Copy)]
-    pub enum PowerEvent {
-        Suspend,
-        ShuttingDown,
+    static TX: OnceLock<Sender<PowerMsg>> = OnceLock::new();
+    static SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
+
+    fn send_and_wait(ev: PowerEvent) {
+        let Some(tx) = TX.get() else { return };
+        let (done_tx, done_rx) = sync_channel(1);
+        if tx.send((ev, Some(done_tx))).is_ok() {
+            let _ = done_rx.recv_timeout(WAIT_LIMIT);
+        }
     }
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_POWERBROADCAST => {
-                // PBT_APMSUSPEND = 4
-                if wparam.0 == 4 {
-                    if let Some(tx) = SUSPEND_TX.get() {
-                        let _ = tx.send(PowerEvent::Suspend);
+                match wparam.0 {
+                    PBT_APMSUSPEND => send_and_wait(PowerEvent::Suspend),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        SHUTDOWN_SENT.store(false, Ordering::SeqCst);
+                        if let Some(tx) = TX.get() {
+                            let _ = tx.send((PowerEvent::Resumed, None));
+                        }
                     }
+                    _ => {}
                 }
                 LRESULT(1)
             }
-            WM_QUERYENDSESSION | WM_ENDSESSION => {
-                if let Some(tx) = SUSPEND_TX.get() {
-                    let _ = tx.send(PowerEvent::ShuttingDown);
+            WM_QUERYENDSESSION => {
+                if !SHUTDOWN_SENT.swap(true, Ordering::SeqCst) {
+                    send_and_wait(PowerEvent::ShuttingDown);
                 }
                 LRESULT(1)
             }
@@ -48,12 +81,11 @@ mod win {
         }
     }
 
-    pub fn start_listener(tx: Sender<PowerEvent>) {
-        let _ = SUSPEND_TX.set(tx);
+    pub fn start_listener(tx: Sender<PowerMsg>) {
+        let _ = TX.set(tx);
         std::thread::spawn(|| unsafe {
             let hinstance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             let class_name = w!("VoltGuardPowerListener");
-
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinstance,
@@ -61,7 +93,8 @@ mod win {
                 ..Default::default()
             };
             RegisterClassW(&wc);
-
+            // Top-level window tersembunyi (bukan message-only) supaya ikut
+            // menerima broadcast WM_POWERBROADCAST/WM_QUERYENDSESSION.
             let hwnd = CreateWindowExW(
                 Default::default(),
                 class_name,
@@ -76,11 +109,10 @@ mod win {
                 Some(hinstance),
                 None,
             );
-
             if hwnd.is_err() {
+                log::error!("gagal membuat window listener power");
                 return;
             }
-
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
                 let _ = TranslateMessage(&msg);
@@ -91,14 +123,8 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{start_listener, PowerEvent};
+pub use win::start_listener;
 
 #[cfg(not(windows))]
-#[derive(Debug, Clone, Copy)]
-pub enum PowerEvent {
-    Suspend,
-    ShuttingDown,
-}
+pub fn start_listener(_tx: Sender<PowerMsg>) {}
 
-#[cfg(not(windows))]
-pub fn start_listener(_tx: std::sync::mpsc::Sender<PowerEvent>) {}

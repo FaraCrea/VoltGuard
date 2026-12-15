@@ -32,25 +32,52 @@
 
   <!-- Modal Pengaturan Koneksi Perangkat Tuya LAN -->
   <div id="device-modal" class="fixed inset-0 z-40 hidden items-center justify-center bg-slate-900/25 backdrop-blur-[2px] p-4">
-    <div class="bg-white w-full max-w-md rounded-2xl border border-slate-200 shadow-window overflow-hidden">
+    <div class="bg-white w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border border-slate-200 shadow-window">
       <div class="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
         <div>
-          <h2 class="text-sm font-semibold text-slate-900">Koneksi Perangkat Tuya (Local LAN)</h2>
-          <p class="text-xs text-slate-500 mt-0.5">LAN prioritas, Cloud fallback otomatis</p>
+          <h2 class="text-sm font-semibold text-slate-900">Perangkat Tuya</h2>
+          <p class="text-xs text-slate-500 mt-0.5">Kontrol lewat LAN lokal, Cloud sebagai cadangan otomatis</p>
         </div>
         <button onclick="closeDeviceModal()" class="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center transition">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
       </div>
       <div class="p-6 space-y-4 text-xs">
-        <div class="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-800 space-y-1.5">
-          <p class="font-semibold">Device harus sudah connect WiFi dulu (lewat app Smart Life/Tuya Smart), baru bisa discan di sini.</p>
-          <ol class="list-decimal list-inside space-y-0.5">
-            <li>Pairing WiFi device pakai app <b>Smart Life</b> / <b>Tuya Smart</b> di HP (lampu kedap-kedip → nyala stabil = sudah connect).</li>
-            <li>Klik <b>Scan LAN</b> di bawah → isi otomatis Device ID, IP, versi protokol.</li>
-            <li><b>Local Key</b> tetap manual — ambil dari <a href="https://iot.tuya.com" target="_blank" class="underline">Tuya IoT Platform</a> (link project Cloud ke device), scan LAN tidak bisa dapat ini demi keamanan.</li>
-          </ol>
+        <!-- Daftar perangkat tersimpan -->
+        <div id="device-list-wrap" class="hidden space-y-1.5">
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Perangkat Tersimpan</div>
+          <div id="device-list" class="space-y-1.5"></div>
         </div>
+
+        <!-- Cara cepat: impor otomatis -->
+        <div class="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-2.5">
+          <div>
+            <p class="font-semibold text-emerald-900">Cara cepat: impor otomatis (disarankan)</p>
+            <p class="text-emerald-800 mt-0.5 leading-relaxed">Isi sekali, VoltGuard ambil semua perangkat, Local Key, IP, versi protokol, dan region sendiri.</p>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <input type="text" id="cloud-access-id" placeholder="Access ID" autocomplete="off" class="w-full px-3 py-2 rounded-xl border border-emerald-200 bg-white font-mono text-slate-800 focus:outline-none focus:border-emerald-600" />
+            <input type="password" id="cloud-access-secret" placeholder="Access Secret" autocomplete="off" class="w-full px-3 py-2 rounded-xl border border-emerald-200 bg-white font-mono text-slate-800 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <details class="text-emerald-900">
+              <summary class="cursor-pointer select-none font-medium">Dapat dari mana? (sekali saja, ±5 menit)</summary>
+              <ol class="list-decimal list-inside space-y-0.5 mt-1.5 leading-relaxed">
+                <li>Daftar gratis di <b>iot.tuya.com</b> → Cloud → <b>Create Cloud Project</b> (Data Center bebas, VoltGuard cari sendiri).</li>
+                <li>Tab <b>Devices → Link App Account</b> → scan QR pakai app <b>Smart Life</b> di HP.</li>
+                <li>Tab <b>Overview</b> → salin <b>Access ID</b> &amp; <b>Access Secret</b> ke sini.</li>
+              </ol>
+            </details>
+            <button id="import-btn" onclick="cloudImport()" class="shrink-0 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 font-medium text-white transition disabled:opacity-60">
+              Impor Otomatis
+            </button>
+          </div>
+          <div id="import-result" class="hidden text-emerald-900 leading-relaxed"></div>
+        </div>
+
+        <details id="manual-section" class="rounded-xl border border-slate-200 p-3.5">
+          <summary class="cursor-pointer select-none font-semibold text-slate-700">Tambah manual (kalau sudah punya Local Key)</summary>
+          <div class="space-y-4 mt-3">
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="block font-medium text-slate-700 mb-1.5">Nama Perangkat</label>
@@ -80,7 +107,8 @@
           <div>
             <label class="block font-medium text-slate-700 mb-1.5">Versi Protokol</label>
             <select id="cfg-version" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-mono text-slate-800 focus:outline-none focus:border-slate-900">
-              <option value="3.3" selected>v3.3 (didukung LAN)</option>
+              <option value="3.3" selected>v3.3 (LAN)</option>
+              <option value="3.1">v3.1 (lewat Cloud)</option>
               <option value="3.4">v3.4 (lewat Cloud)</option>
               <option value="3.5">v3.5 (lewat Cloud)</option>
             </select>
@@ -91,7 +119,7 @@
             Scan LAN
           </button>
           <div class="flex gap-2">
-            <button onclick="testLanPing()" class="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 font-medium text-slate-700 transition">
+            <button id="test-btn" onclick="testDeviceConnection()" class="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 font-medium text-slate-700 transition disabled:opacity-60">
               Tes Koneksi
             </button>
             <button onclick="saveDeviceConfig()" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 font-medium text-white transition">
@@ -100,6 +128,8 @@
           </div>
         </div>
         <div id="scan-results" class="hidden space-y-1.5 pt-2 border-t border-slate-100"></div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -126,6 +156,7 @@
       </div>
 
       <div class="flex items-center gap-2.5">
+        <select id="device-picker" onchange="setActiveDevice(this.value)" class="hidden max-w-[160px] px-3 py-2 rounded-full border border-slate-200/80 bg-white text-xs font-medium text-slate-700 focus:outline-none"></select>
         <button onclick="openDeviceModal()" title="Pengaturan Perangkat Tuya" class="px-3 py-2 rounded-full border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 text-xs font-medium flex items-center gap-1.5 transition">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
@@ -199,6 +230,11 @@
                 </span>
               </div>
               <p id="plug-last-action" class="text-xs text-slate-500 mt-1">Belum ada perangkat dikonfigurasi</p>
+              <p id="plug-error" class="hidden text-[11px] text-rose-600 mt-1 leading-snug"></p>
+              <div class="flex items-center gap-3 mt-1.5">
+                <button id="refresh-btn" onclick="refreshDevice()" class="text-[11px] font-medium text-slate-500 hover:text-slate-900 underline-offset-2 hover:underline">Cek status</button>
+                <button id="resume-btn" onclick="resumeAutomation()" class="hidden text-[11px] font-medium text-amber-700 hover:text-amber-900 underline-offset-2 hover:underline">Lanjutkan otomatis</button>
+              </div>
             </div>
 
             <button onclick="togglePlugManual()" id="manual-btn" class="px-4 py-2.5 rounded-xl font-medium text-xs transition-all active:scale-95 bg-slate-100 hover:bg-slate-200/80 text-slate-800" disabled>
@@ -222,6 +258,9 @@
           <button onclick="switchTab('schedule')" id="tab-btn-schedule" class="px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5">
             <span>Jadwal ON / OFF</span>
             <span id="tab-schedule-dot" class="w-1.5 h-1.5 rounded-full bg-slate-300"></span>
+          </button>
+          <button onclick="switchTab('log')" id="tab-btn-log" class="px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition">
+            Log Aktivitas
           </button>
         </div>
 
@@ -306,8 +345,16 @@
                   <option value="60">60 mnt</option>
                 </select>
               </div>
-              <p class="text-[11px] text-slate-500 leading-relaxed">Tunda otomatisasi sementara jika saklar diubah manual oleh pengguna.</p>
+              <p class="text-[11px] text-slate-500 leading-relaxed">Tunda otomatisasi sementara jika saklar diubah manual (dari app ini, app Smart Life, atau tombol fisik).</p>
             </div>
+
+            <label class="sm:col-span-3 p-3 rounded-xl border border-slate-200/80 bg-slate-50/60 hover:bg-slate-50 transition cursor-pointer flex items-center justify-between gap-3">
+              <div>
+                <span class="text-xs font-semibold text-slate-800">Jalan otomatis saat Windows menyala</span>
+                <p class="text-[11px] text-slate-500 leading-relaxed">VoltGuard langsung aktif di System Tray setiap login, tanpa perlu dibuka.</p>
+              </div>
+              <input type="checkbox" id="autostart" checked onchange="updateSafety()" class="w-4 h-4 rounded accent-slate-900 cursor-pointer" />
+            </label>
 
           </div>
         </div>
@@ -357,6 +404,14 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div id="panel-log" class="hidden bg-white rounded-2xl p-5 border border-slate-200/70 shadow-card space-y-3">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-slate-900">Log Aktivitas</h3>
+          <span class="text-[11px] text-slate-400">80 kejadian terakhir sejak app dibuka</span>
+        </div>
+        <div id="activity-list" class="space-y-1 max-h-80 overflow-y-auto font-mono text-[11px]"></div>
       </div>
 
     </main>

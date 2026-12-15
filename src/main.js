@@ -7,30 +7,35 @@ let state = {
   devices_runtime: [],
 };
 
-function primaryDeviceId() {
-  return state.config?.devices?.[0]?.id ?? null;
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-function switchTab(tab) {
-  const btnBat = document.getElementById('tab-btn-battery');
-  const btnSch = document.getElementById('tab-btn-schedule');
-  const panBat = document.getElementById('panel-battery');
-  const panSch = document.getElementById('panel-schedule');
+function primaryDeviceId() {
+  const devices = state.config?.devices ?? [];
+  const active = state.config?.active_device_id;
+  if (active && devices.some(d => d.id === active)) return active;
+  return devices[0]?.id ?? null;
+}
 
-  if (tab === 'battery') {
-    btnBat.className = 'px-4 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-900 shadow-sm transition';
-    btnSch.className = 'px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5';
-    panBat.classList.remove('hidden');
-    panSch.classList.add('hidden');
-  } else {
-    btnSch.className = 'px-4 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-900 shadow-sm transition flex items-center gap-1.5';
-    btnBat.className = 'px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition';
-    panSch.classList.remove('hidden');
-    panBat.classList.add('hidden');
+let lastScan = [];
+
+function switchTab(tab) {
+  const ACTIVE = 'px-4 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-900 shadow-sm transition flex items-center gap-1.5';
+  const IDLE = 'px-4 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition flex items-center gap-1.5';
+  for (const t of ['battery', 'schedule', 'log']) {
+    document.getElementById(`tab-btn-${t}`).className = t === tab ? ACTIVE : IDLE;
+    document.getElementById(`panel-${t}`).classList.toggle('hidden', t !== tab);
   }
 }
 
 function openDeviceModal() {
+  const cloud = state.config?.cloud;
+  if (cloud) {
+    document.getElementById('cloud-access-id').value = cloud.access_id || '';
+    document.getElementById('cloud-access-secret').value = cloud.access_secret || '';
+  }
+  renderDeviceList();
   const modal = document.getElementById('device-modal');
   modal.classList.remove('hidden');
   modal.classList.add('flex');
@@ -55,40 +60,143 @@ async function testLanPing() {
 }
 
 async function scanLan() {
-  showToast('Scan LAN 4 detik...');
-  const results = await invoke('scan_lan_devices');
+  showToast('Mencari perangkat di WiFi (6 detik)...');
+  lastScan = await invoke('scan_lan_devices');
   const box = document.getElementById('scan-results');
-  if (results.length === 0) {
-    box.innerHTML = `<p class="text-slate-400">Tidak ada device ditemukan. Pastikan device sudah connect WiFi lewat app Smart Life/Tuya Smart dulu (lampu nyala stabil, bukan kedap-kedip).</p>`;
+  if (lastScan.length === 0) {
+    box.innerHTML = `<p class="text-slate-400">Tidak ada perangkat terdengar. Pastikan perangkat sudah tersambung WiFi lewat app Smart Life (lampu menyala stabil) dan laptop di WiFi yang sama, bukan jaringan tamu.</p>`;
   } else {
-    box.innerHTML = results.map(d => `
-      <button type="button" class="w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 transition"
-        onclick="document.getElementById('cfg-device-id').value='${d.gw_id}'; document.getElementById('cfg-ip').value='${d.ip}'; document.getElementById('cfg-version').value='${d.version}';">
-        <span class="font-mono font-semibold">${d.gw_id}</span> — ${d.ip} <span class="text-slate-400">(v${d.version})</span>
+    box.innerHTML = lastScan.map((d, i) => `
+      <button type="button" data-scan="${i}" class="scan-pick w-full text-left px-2.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 transition">
+        <span class="font-mono font-semibold">${esc(d.gw_id)}</span> — ${esc(d.ip)} <span class="text-slate-400">(v${esc(d.version)})</span>
       </button>
     `).join('');
+    box.querySelectorAll('.scan-pick').forEach(btn => btn.addEventListener('click', () => {
+      const d = lastScan[Number(btn.dataset.scan)];
+      document.getElementById('cfg-device-id').value = d.gw_id;
+      document.getElementById('cfg-ip').value = d.ip;
+      document.getElementById('cfg-version').value = d.version;
+    }));
   }
   box.classList.remove('hidden');
 }
 
-async function saveDeviceConfig() {
-  const device = {
+function readDeviceForm() {
+  const kind = document.getElementById('cfg-kind').value;
+  return {
     id: crypto.randomUUID(),
-    name: document.getElementById('cfg-name').value || 'Charger Laptop',
-    device_id: document.getElementById('cfg-device-id').value,
-    local_key: document.getElementById('cfg-local-key').value,
-    ip: document.getElementById('cfg-ip').value,
+    name: document.getElementById('cfg-name').value.trim() || (kind === 'lamp' ? 'Lampu' : 'Charger Laptop'),
+    device_id: document.getElementById('cfg-device-id').value.trim(),
+    local_key: document.getElementById('cfg-local-key').value.trim(),
+    ip: document.getElementById('cfg-ip').value.trim(),
     protocol_version: document.getElementById('cfg-version').value,
-    dps_switch: 1,
-    kind: document.getElementById('cfg-kind').value,
+    dps_switch: kind === 'lamp' ? 20 : 1,
+    kind,
   };
-  if (!device.device_id || !device.local_key || !device.ip) {
-    return showToast('Device ID, Local Key, dan IP wajib diisi');
+}
+
+async function testDeviceConnection() {
+  const device = readDeviceForm();
+  const btn = document.getElementById('test-btn');
+  btn.disabled = true;
+  try {
+    const r = await invoke('test_device_connection', { device });
+    if (r.ip !== device.ip) document.getElementById('cfg-ip').value = r.ip;
+    if (r.version !== device.protocol_version) document.getElementById('cfg-version').value = r.version;
+    const st = r.plug_on == null ? 'status terbaca' : `saklar sedang ${r.plug_on ? 'ON' : 'OFF'}`;
+    showToast(`Berhasil: ${st} (${r.latency_ms ?? '?'} ms)`);
+  } catch (e) {
+    showToast(`Gagal: ${e}`, true);
+  } finally {
+    btn.disabled = false;
   }
-  await invoke('add_device', { device });
+}
+
+async function cloudImport() {
+  const accessId = document.getElementById('cloud-access-id').value.trim();
+  const accessSecret = document.getElementById('cloud-access-secret').value.trim();
+  if (!accessId || !accessSecret) return showToast('Isi Access ID dan Access Secret dulu', true);
+  const btn = document.getElementById('import-btn');
+  const box = document.getElementById('import-result');
+  btn.disabled = true;
+  btn.textContent = 'Mengimpor...';
+  box.classList.remove('hidden');
+  box.textContent = 'Menghubungi Tuya Cloud dan memindai WiFi (±10 detik)...';
+  try {
+    const r = await invoke('cloud_import', { accessId, accessSecret });
+    const lines = [`Region akun: <b>${esc(r.region.toUpperCase())}</b>, ${r.total_cloud} perangkat di akun.`];
+    if (r.added.length) lines.push(`Ditambahkan: ${r.added.map(esc).join(', ')}.`);
+    if (r.updated.length) lines.push(`Diperbarui: ${r.updated.map(esc).join(', ')}.`);
+    if (r.not_found_on_lan.length) lines.push(`Tidak terdengar di WiFi ini (cek apakah menyala &amp; di jaringan yang sama): ${r.not_found_on_lan.map(esc).join(', ')}.`);
+    box.innerHTML = lines.join('<br>');
+    showToast(r.added.length || r.updated.length ? 'Impor selesai' : 'Impor selesai, tidak ada perangkat baru');
+    await refreshState();
+    renderDeviceList();
+  } catch (e) {
+    box.textContent = `Gagal: ${e}`;
+    showToast('Impor gagal', true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Impor Otomatis';
+  }
+}
+
+function renderDeviceList() {
+  const devices = state.config?.devices ?? [];
+  document.getElementById('device-list-wrap').classList.toggle('hidden', devices.length === 0);
+  document.getElementById('device-list').innerHTML = devices.map(d => {
+    const rt = state.devices_runtime.find(r => r.device_id === d.id);
+    const dot = rt?.online ? 'bg-emerald-500' : 'bg-slate-300';
+    return `
+      <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-slate-200">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5 font-semibold text-slate-800"><span class="w-1.5 h-1.5 rounded-full ${dot}"></span>${esc(d.name)}</div>
+          <div class="font-mono text-[11px] text-slate-400 truncate">${esc(d.ip)} · v${esc(d.protocol_version)} · ${d.kind === 'lamp' ? 'Lampu' : 'Plug'}</div>
+        </div>
+        <button data-remove="${esc(d.id)}" class="remove-dev shrink-0 px-2 py-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition">Hapus</button>
+      </div>`;
+  }).join('');
+  document.querySelectorAll('.remove-dev').forEach(btn => btn.addEventListener('click', async () => {
+    const d = devices.find(x => x.id === btn.dataset.remove);
+    if (!d || !confirm(`Hapus "${d.name}" beserta jadwalnya?`)) return;
+    await invoke('remove_device', { deviceId: d.id });
+    await refreshState();
+    renderDeviceList();
+  }));
+}
+
+async function saveDeviceConfig() {
+  const device = readDeviceForm();
+  try {
+    await invoke('add_device', { device });
+  } catch (e) {
+    return showToast(`${e}`, true);
+  }
   closeDeviceModal();
-  showToast('Konfigurasi perangkat disimpan');
+  showToast('Perangkat disimpan');
   await refreshState();
+}
+
+async function setActiveDevice(id) {
+  await invoke('set_active_device', { deviceId: id });
+  await refreshState();
+}
+
+async function refreshDevice() {
+  const id = primaryDeviceId();
+  if (!id) return;
+  try {
+    await invoke('refresh_device', { deviceId: id });
+  } catch (e) {
+    showToast(`Gagal: ${e}`, true);
+  }
+}
+
+async function resumeAutomation() {
+  const id = primaryDeviceId();
+  if (!id) return;
+  await invoke('resume_automation', { deviceId: id });
+  showToast('Otomatisasi dilanjutkan');
 }
 
 async function toggleAutomation() {
@@ -103,9 +211,10 @@ async function togglePlugManual() {
   const id = primaryDeviceId();
   if (!id) return showToast('Belum ada perangkat dikonfigurasi');
   try {
-    await invoke('toggle_plug_manual', { deviceId: id });
+    const rt = state.devices_runtime.find(d => d.device_id === id);
+    await invoke('set_plug', { deviceId: id, on: !(rt?.plug_on) });
   } catch (e) {
-    showToast(`Gagal: ${e}`);
+    showToast(`Gagal: ${e}`, true);
   }
 }
 
@@ -145,7 +254,12 @@ async function updateSafety() {
   state.config.cooldown_secs = parseInt(document.getElementById('safe-cooldown').value, 10);
   state.config.override_minutes = parseInt(document.getElementById('safe-override').value, 10);
   state.config.battery_priority_guard = document.getElementById('battery-priority-guard').checked;
-  await invoke('save_config', { cfg: state.config });
+  state.config.autostart = document.getElementById('autostart').checked;
+  try {
+    await invoke('save_config', { cfg: state.config });
+  } catch (e) {
+    return showToast(`Gagal menyimpan: ${e}`, true);
+  }
   showToast('Pengaturan keamanan diperbarui');
 }
 
@@ -185,6 +299,28 @@ async function addSchedule() {
   await refreshState();
 }
 
+function scheduleDeviceTag(item) {
+  const devices = state.config?.devices ?? [];
+  if (devices.length < 2) return '';
+  const d = devices.find(x => x.id === item.device_id);
+  return d ? `<span class="text-[11px] text-slate-400">· ${esc(d.name)}</span>` : '';
+}
+
+function renderActivity() {
+  const box = document.getElementById('activity-list');
+  const items = state.activity ?? [];
+  if (items.length === 0) {
+    box.innerHTML = `<p class="text-slate-400 font-sans text-xs">Belum ada aktivitas.</p>`;
+    return;
+  }
+  box.innerHTML = items.map(a => `
+    <div class="flex gap-2 ${a.ok ? 'text-slate-600' : 'text-rose-600'}">
+      <span class="text-slate-400 shrink-0">${esc(a.time)}</span>
+      <span class="shrink-0 font-semibold">${esc(a.device)}</span>
+      <span class="break-words">${esc(a.message)}</span>
+    </div>`).join('');
+}
+
 function renderSchedules() {
   const container = document.getElementById('schedule-list');
   const schedules = state.config?.schedules ?? [];
@@ -201,9 +337,9 @@ function renderSchedules() {
         <div>
           <div class="flex items-center gap-2">
             <span class="font-mono text-sm font-bold text-slate-900">${item.time}</span>
-            <span class="text-xs font-medium text-slate-700">• ${item.label}</span>
+            <span class="text-xs font-medium text-slate-700">• ${esc(item.label)}</span>${scheduleDeviceTag(item)}
           </div>
-          <span class="text-[11px] text-slate-400">${item.days}</span>
+          <span class="text-[11px] text-slate-400">${esc(item.days)}</span>
         </div>
       </div>
       <div class="flex items-center gap-2">
@@ -227,10 +363,18 @@ function render() {
   document.getElementById('master-toggle').checked = cfg.auto_active;
   document.getElementById('auto-status-label').textContent = cfg.auto_active ? 'Otomatisasi Aktif' : 'Mode Manual';
 
+  const picker = document.getElementById('device-picker');
+  picker.classList.toggle('hidden', cfg.devices.length < 2);
+  picker.innerHTML = cfg.devices.map(d => `<option value="${esc(d.id)}" ${d.id === deviceId ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
+
   if (device) {
     document.getElementById('header-proto-badge').textContent = `Tuya v${device.protocol_version}`;
     document.getElementById('header-ip-label').textContent = `${device.ip} • ${device.name}`;
-    document.getElementById('header-dot').className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
+    document.getElementById('header-dot').className = `w-1.5 h-1.5 rounded-full ${runtime?.online ? 'bg-emerald-500' : 'bg-amber-400'}`;
+  } else {
+    document.getElementById('header-proto-badge').textContent = 'Belum ada device';
+    document.getElementById('header-ip-label').textContent = 'Klik Perangkat untuk mulai';
+    document.getElementById('header-dot').className = 'w-1.5 h-1.5 rounded-full bg-slate-300';
   }
 
   const percentEl = document.getElementById('battery-percent');
@@ -276,6 +420,7 @@ function render() {
   document.getElementById('safe-cooldown').value = cfg.cooldown_secs;
   document.getElementById('safe-override').value = cfg.override_minutes;
   document.getElementById('battery-priority-guard').checked = cfg.battery_priority_guard;
+  document.getElementById('autostart').checked = cfg.autostart;
   document.getElementById('schedule-master').checked = cfg.schedule_enabled;
 
   const plugText = document.getElementById('plug-status-text');
@@ -286,9 +431,25 @@ function render() {
 
   manualBtn.disabled = !device;
 
+  const errEl = document.getElementById('plug-error');
+  document.getElementById('resume-btn').classList.toggle('hidden', !runtime?.manual_override_active);
+  document.getElementById('refresh-btn').classList.toggle('hidden', !device);
+  document.getElementById('plug-latency').textContent = runtime?.latency_ms != null ? `${runtime.latency_ms} ms` : '—';
+  errEl.classList.toggle('hidden', !runtime?.last_error);
+  errEl.textContent = runtime?.last_error ?? '';
+
   if (runtime) {
     overrideBadge.classList.toggle('hidden', !runtime.manual_override_active);
-    if (runtime.plug_on) {
+    if (runtime.manual_override_active) {
+      const m = Math.ceil(runtime.manual_override_remaining_secs / 60);
+      overrideBadge.textContent = `Jeda Manual · ${m} mnt`;
+    }
+    if (!runtime.state_known) {
+      plugText.textContent = '?';
+      plugText.className = 'text-3xl font-bold tracking-tight text-slate-300';
+      manualBtn.textContent = 'Nyalakan Plug';
+      manualBtn.className = 'px-4 py-2.5 rounded-xl font-medium text-xs transition-all active:scale-95 bg-slate-900 hover:bg-slate-800 text-white shadow-sm';
+    } else if (runtime.plug_on) {
       plugText.textContent = 'ON';
       plugText.className = 'text-3xl font-bold tracking-tight text-emerald-600';
       manualBtn.textContent = 'Matikan Plug';
@@ -320,19 +481,20 @@ function render() {
   }
 
   renderSchedules();
+  renderActivity();
 }
 
-function showToast(msg) {
+function showToast(msg, isError = false) {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
   el.className = 'pointer-events-auto bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-xl shadow-lg flex items-center gap-2 transition-all duration-300 opacity-0 translate-y-1';
-  el.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span><span>${msg}</span>`;
+  el.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${isError ? 'bg-rose-400' : 'bg-emerald-400'} shrink-0"></span><span>${esc(msg)}</span>`;
   container.appendChild(el);
   requestAnimationFrame(() => el.classList.remove('opacity-0', 'translate-y-1'));
   setTimeout(() => {
     el.classList.add('opacity-0', 'translate-y-1');
     setTimeout(() => el.remove(), 250);
-  }, 2600);
+  }, isError ? 5000 : 2600);
 }
 
 async function refreshState() {
@@ -346,6 +508,11 @@ window.closeDeviceModal = closeDeviceModal;
 window.testLanPing = testLanPing;
 window.scanLan = scanLan;
 window.saveDeviceConfig = saveDeviceConfig;
+window.testDeviceConnection = testDeviceConnection;
+window.cloudImport = cloudImport;
+window.setActiveDevice = setActiveDevice;
+window.refreshDevice = refreshDevice;
+window.resumeAutomation = resumeAutomation;
 window.toggleAutomation = toggleAutomation;
 window.togglePlugManual = togglePlugManual;
 window.setThreshold = setThreshold;

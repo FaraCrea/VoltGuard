@@ -6,40 +6,50 @@ Tuya berdasarkan persentase baterai laptop & jadwal harian.
 ## Fitur
 
 - Baca baterai Windows real-time (`GetSystemPowerStatus`, native Win32 API).
-- Kontrol Tuya **LAN lokal** (protokol v3.3, AES-ECB) sebagai jalur utama —
-  latensi rendah, gak lewat internet.
-- Fallback otomatis ke **Tuya Cloud OpenAPI** kalau LAN gagal, atau device
-  pakai protokol v3.4/v3.5 (negosiasi session key v3.4/v3.5 belum
-  diimplementasikan di modul LAN — lihat bagian Keterbatasan).
-- Auto-scan device Tuya di jaringan lokal (UDP broadcast discovery).
-- Aturan ON/OFF berbasis ambang baterai + preset cepat (20–80%, 30–85%, 15–95%).
-- Jeda anti-bouncing (cooldown) & tahan manual (override) saat saklar diubah
-  tangan.
-- Auto-OFF saat laptop Sleep/Hibernate/Shutdown (`WM_POWERBROADCAST`).
-- Jadwal ON/OFF harian + "Prioritaskan Batas Aman Baterai" biar gak overcharge
-  walau jadwal minta ON.
-- Minimize ke System Tray Windows, tetap jalan di latar belakang.
-- Local Key & Access Secret Tuya dienkripsi pakai Windows DPAPI di disk
-  (`%APPDATA%\VoltGuard\config.json`), bukan plaintext.
+- **Setup sekali klik**: isi Access ID/Secret Tuya Cloud sekali, VoltGuard ambil
+  semua perangkat + Local Key, cari IP & versi protokol lewat scan WiFi, dan
+  deteksi region data center sendiri. Tidak perlu salin Device ID/Local Key manual.
+- Kontrol Tuya **LAN lokal** (protokol v3.3, AES-ECB) sebagai jalur utama,
+  fallback otomatis ke **Tuya Cloud OpenAPI**.
+- **Status asli plug disinkron** tiap 60 detik. Kalau saklar diubah dari app
+  Smart Life atau tombol fisik, otomatisasi dijeda sesuai "Tahan Manual".
+- **IP berubah? Otomatis dicari ulang** lewat broadcast LAN dan disimpan.
+- Aturan ON/OFF berbasis ambang baterai + preset cepat, jeda anti-bouncing,
+  jeda otomatis 45 detik setelah perintah gagal (tidak membanjiri jaringan).
+- Auto-OFF saat laptop Sleep/Shutdown: Windows ditahan maks 4 detik sampai
+  perintah OFF terkirim.
+- Jadwal ON/OFF harian dengan filter hari (Setiap Hari / Sen–Jum / Sab–Min) +
+  "Prioritaskan Batas Aman Baterai".
+- Banyak perangkat: pilih perangkat aktif di header, hapus perangkat, log aktivitas.
+- Jalan otomatis saat login Windows (langsung diam di System Tray).
+- Local Key & Access Secret dienkripsi Windows DPAPI di disk
+  (`%APPDATA%\VoltGuard\config.json`), disimpan atomik (tidak korup saat mati listrik).
 
-## Keterbatasan saat ini (jujur, biar gak salah ekspektasi)
+## Perbaikan bug penting (v0.2)
 
-- **Protokol LAN v3.3 belum pernah diuji ke device fisik.** Byte-level
-  framingnya ditulis sesuai spesifikasi publik yang dipakai proyek
-  open-source (tuyapi/tinytuya), tapi kemungkinan ada penyesuaian kecil
-  dibutuhkan saat tes pertama ke smart plug asli. Kalau gagal, cek bagian
-  Troubleshooting di bawah.
-- **v3.4 / v3.5 LAN belum didukung** (butuh negosiasi session key
-  HMAC-SHA256 + AES-GCM yang belum diimplementasikan). Device dengan versi
-  ini otomatis lewat Cloud API — pastikan isi juga Access ID/Secret di
-  pengaturan Cloud.
-- Suhu & voltase baterai **sengaja tidak ditampilkan** — Windows gak punya
-  API standar yang reliable buat itu di semua laptop (mockup awal dari
-  Gemini menampilkan angka ini tapi itu data contoh, bukan baca asli).
-- UI saat ini fokus ke satu device utama (Smart Plug charger). Manajemen
-  multi-device (switch antar Smart Plug & Lampu) sudah ada di backend
-  (`kind: "plug" | "lamp"`, DPS 1 vs DPS 20) tapi belum ada device-picker di
-  UI — masih kontrol device pertama di daftar.
+- **Kontrol LAN selalu "gagal" padahal plug merespons.** Plug v3.3 membalas
+  CONTROL (cmd 7) dengan frame STATUS (cmd 8) berisi retcode 4 byte + header
+  `"3.3"` + ciphertext. Parser lama tidak membuang retcode + header, jadi data
+  83 byte (bukan kelipatan 16) dikirim ke AES dan dekripsi selalu gagal. Kini
+  frame dibaca utuh lewat `tuya/frame.rs`, cmd 8 diterima sebagai sukses.
+- **Scan LAN selalu kosong.** Kunci broadcast seharusnya MD5("yGAdlopoPVldABfn"),
+  dan payload harus dipotong sesuai frame 55AA.
+- **Plug yang sudah ON saat app dibuka tidak pernah dimatikan** (status awal
+  dianggap OFF). Kini status dibaca dari device.
+- Pengaturan DPS per perangkat (lampu = 20) sebelumnya diabaikan.
+- Filter hari di jadwal sebelumnya diabaikan.
+- Config lama yang gagal dibaca sebelumnya diganti default → daftar perangkat hilang.
+
+## Keterbatasan saat ini
+
+- **v3.4 / v3.5 LAN belum didukung** (butuh negosiasi session key). Perangkat
+  versi ini otomatis lewat Cloud API.
+- Local Key hanya bisa diambil dari Tuya Cloud (aturan Tuya), jadi setup
+  pertama tetap butuh Access ID/Secret dari akun Tuya IoT gratis.
+- UI masih memuat Tailwind & font dari CDN, jadi tampilan butuh internet saat
+  app dibuka. Logika otomatisasi tetap jalan tanpa internet.
+- Suhu & voltase baterai sengaja tidak ditampilkan (Windows tidak punya API
+  standar yang reliable).
 
 ## Cara ambil Local Key & Device ID (Tuya LAN)
 
@@ -62,6 +72,13 @@ Tuya berdasarkan persentase baterai laptop & jadwal harian.
    Central Europe/EU kalau daftar dari Indonesia — cek di app Smart Life →
    Me → Settings → Account and Security).
 
+## Tes
+
+```powershell
+cd src-tauri
+cargo test
+```
+
 ## Menjalankan di mode development
 
 ```powershell
@@ -82,9 +99,11 @@ Installer (NSIS/MSI) ada di `src-tauri/target/release/bundle/`.
 | File | Tanggung jawab |
 |---|---|
 | `battery_monitor.rs` | Baca status baterai Windows native |
+| `tuya/frame.rs` | Framing paket 55AA (murni, dites unit) |
 | `tuya/lan.rs` | Protokol Tuya LAN v3.3 (TCP port 6668) |
 | `tuya/discovery.rs` | Auto-scan device via UDP broadcast |
-| `tuya/cloud.rs` | Tuya OpenAPI Cloud (fallback) |
+| `tuya/cloud.rs` | Tuya OpenAPI: impor perangkat, deteksi region, fallback |
+| `autostart.rs` | Jalan otomatis saat login Windows |
 | `devices.rs` | Orkestrasi LAN-dulu-baru-Cloud per device |
 | `scheduler.rs` | Logika murni: aturan baterai, cooldown, jadwal |
 | `power_events.rs` | Hook `WM_POWERBROADCAST` (Sleep/Shutdown) |

@@ -1,6 +1,6 @@
 [package]
 name = "voltguard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Otomatisasi Smart Plug Tuya berdasarkan baterai laptop"
 authors = ["cahyo"]
 edition = "2024"
@@ -33,7 +33,6 @@ chrono = "0.4"
 log = "0.4"
 base64 = "0.22"
 dirs = "5"
-crc32fast = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

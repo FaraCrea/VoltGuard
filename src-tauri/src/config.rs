@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+fn default_version() -> String {
+    "3.3".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct TuyaDevice {
     pub id: String,
     pub name: String,
@@ -10,8 +14,12 @@ pub struct TuyaDevice {
     /// Local key, disimpan ter-enkripsi DPAPI (base64) di disk, plaintext di memori runtime.
     pub local_key: String,
     pub ip: String,
+    #[serde(default = "default_version")]
     pub protocol_version: String,
+    /// Nomor DPS saklar (1 = smart plug, 20 = lampu). 0 = tentukan dari `kind`.
+    #[serde(default)]
     pub dps_switch: u8,
+    #[serde(default)]
     pub kind: String, // "plug" | "lamp"
 }
 
@@ -33,9 +41,17 @@ pub struct ScheduleItem {
     pub enabled: bool,
 }
 
+/// `serde(default)` supaya config lama tetap terbaca saat field baru
+/// ditambahkan (sebelumnya config gagal parse → reset ke default → daftar
+/// device hilang saat disimpan ulang).
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct AppConfig {
     pub devices: Vec<TuyaDevice>,
+    /// Device yang tampil & dikontrol di kartu utama UI.
+    pub active_device_id: Option<String>,
+    /// Jalankan otomatis saat Windows login (diam di tray).
+    pub autostart: bool,
     pub cloud: Option<CloudConfig>,
     pub auto_active: bool,
     pub min_limit: u8,
@@ -52,6 +68,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             devices: vec![],
+            active_device_id: None,
+            autostart: true,
             cloud: None,
             auto_active: true,
             min_limit: 25,
@@ -149,8 +167,13 @@ pub fn load_config() -> AppConfig {
     let Ok(raw) = fs::read_to_string(&path) else {
         return AppConfig::default();
     };
-    let Ok(mut cfg): Result<AppConfig, _> = serde_json::from_str(&raw) else {
-        return AppConfig::default();
+    let mut cfg: AppConfig = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("config.json tidak terbaca ({e}); disimpan cadangan sebelum pakai default");
+            let _ = fs::copy(&path, path.with_extension("json.bak"));
+            return AppConfig::default();
+        }
     };
     for d in cfg.devices.iter_mut() {
         d.local_key = dpapi::unprotect(&d.local_key);
@@ -174,5 +197,9 @@ pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
     }
 
     let json = serde_json::to_string_pretty(&to_write)?;
-    fs::write(config_path(), json)
+    // Tulis ke file sementara lalu rename, supaya config tidak korup kalau
+    // laptop mati/sleep tepat saat menyimpan.
+    let tmp = config_path().with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    fs::rename(tmp, config_path())
 }
