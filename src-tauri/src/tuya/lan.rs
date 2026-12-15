@@ -9,8 +9,9 @@
 //!   (Versi lama tidak membuang keduanya, jadi ciphertext 83 byte masuk ke
 //!   AES, dekripsi gagal, dan setiap CONTROL dilaporkan "LAN gagal".)
 //! - Heartbeat (cmd 9) dan frame lain yang tidak relevan dilewati.
-//! - Kalau balasan CONTROL tidak berisi DPS yang diminta, state diverifikasi
-//!   lewat DP_QUERY sebelum dianggap sukses/gagal.
+//! - Kalau balasan CONTROL tidak berisi DPS yang diminta (atau berisi nilai
+//!   lama), state diverifikasi lewat DP_QUERY di koneksi TCP yang sama.
+//!   Koneksi baru hanya dibuka kalau plug sudah menutup yang pertama.
 //! - Sebagian device ("device22") menolak DP_QUERY dengan "data unvalid";
 //!   query diulang lewat CONTROL_NEW (cmd 13) dengan dps null.
 //!
@@ -229,14 +230,23 @@ fn decode_body(key: &[u8; 16], body: &[u8]) -> Result<Option<Value>, LanError> {
     if body.is_empty() {
         return Ok(None);
     }
-    let plain = if body[0] == b'{' {
-        body.to_vec()
-    } else if body.len().is_multiple_of(16) {
-        aes_ecb_decrypt(key, body).ok_or(LanError::BadKey)?
+    // Ciphertext bisa saja diawali byte '{' (1 dari 256), jadi coba dekripsi
+    // dulu kalau panjangnya kelipatan 16; JSON polos hanya cadangan.
+    let plain = if body.len().is_multiple_of(16) {
+        match aes_ecb_decrypt(key, body) {
+            Some(p) => p,
+            None if body[0] == b'{' => body.to_vec(),
+            None => return Err(LanError::BadKey),
+        }
     } else {
-        // Pesan error polos dari device, mis. "json obj data unvalid".
+        // JSON polos atau pesan error polos dari device, mis. "json obj data unvalid".
         body.to_vec()
     };
+    if body[0] == b'{' && serde_json::from_slice::<Value>(&plain).is_err() {
+        if let Ok(v) = serde_json::from_slice::<Value>(body) {
+            return Ok(Some(v));
+        }
+    }
     match serde_json::from_slice::<Value>(&plain) {
         Ok(v) => Ok(Some(v)),
         Err(_) => {
@@ -261,6 +271,19 @@ fn extract_dps(v: &Value) -> Map<String, Value> {
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
+
+/// Satu koneksi TCP ke plug. CONTROL dan verifikasi DP_QUERY memakai koneksi
+/// yang sama, karena sebagian plug menolak koneksi baru tepat setelah koneksi
+/// sebelumnya ditutup.
+struct Session {
+    stream: TcpStream,
+    reader: FrameReader,
+    alive: bool,
+    _conn: ConnGuard,
+}
+
+/// Jeda sebelum membuka koneksi kedua kalau koneksi pertama sudah ditutup plug.
+const RECONNECT_DELAY: Duration = Duration::from_millis(400);
 
 /// Status pembacaan satu sesi perintah.
 #[derive(Default)]
@@ -360,14 +383,14 @@ impl LanDevice {
         }
     }
 
-    /// Kirim satu perintah lalu baca frame sampai dapat jawaban yang relevan.
-    fn exchange(&self, cmd: u32, payload: Value, accept: &[u32]) -> Result<LanReply, LanError> {
+    /// Buka koneksi TCP ke plug.
+    fn open(&self) -> Result<Session, LanError> {
         self.ensure_supported()?;
         let started = Instant::now();
         let addr = self.addr()?;
         self.step(format!("Connect ke {addr}…"));
-        let _conn = ConnGuard::new();
-        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
+        let conn = ConnGuard::new();
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
             let err = connect_error(e);
             self.step(format!("Gagal connect: {err}"));
             err
@@ -375,7 +398,18 @@ impl LanDevice {
         self.step(format!("Tersambung ({} ms)", elapsed_ms(started)));
         stream.set_nodelay(true).ok();
         stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(io_error)?;
+        Ok(Session { stream, reader: FrameReader::new(), alive: true, _conn: conn })
+    }
 
+    /// Kirim satu perintah lalu baca frame sampai dapat jawaban yang relevan.
+    fn exchange_on(
+        &self,
+        sess: &mut Session,
+        cmd: u32,
+        payload: Value,
+        accept: &[u32],
+        started: Instant,
+    ) -> Result<LanReply, LanError> {
         let (seq, packet) = self.build(cmd, &payload);
         tracing::debug!(
             target: "voltguard::tuya",
@@ -386,15 +420,18 @@ impl LanDevice {
             hex(&packet)
         );
         self.step(format!("Kirim cmd {cmd} ({}) seq {seq}, {} byte", cmd_name(cmd), packet.len()));
-        stream.write_all(&packet).map_err(io_error)?;
+        if let Err(e) = sess.stream.write_all(&packet) {
+            sess.alive = false;
+            self.step(format!("Gagal kirim: {e}"));
+            return Err(io_error(e));
+        }
 
-        let mut reader = FrameReader::new();
         let mut buf = [0u8; 2048];
-        let mut deadline = started + REPLY_TIMEOUT;
+        let mut deadline = Instant::now() + REPLY_TIMEOUT;
         let mut st = ReadState::default();
 
         loop {
-            while let Some(next) = reader.next_frame() {
+            while let Some(next) = sess.reader.next_frame() {
                 let f = match next {
                     Ok(f) => f,
                     Err(DecodeError::BadCrc(raw)) => {
@@ -427,15 +464,17 @@ impl LanDevice {
             if now >= deadline {
                 return self.finish_without_answer(&st, started, true);
             }
-            stream.set_read_timeout(Some(deadline - now)).map_err(io_error)?;
-            match stream.read(&mut buf) {
+            sess.stream.set_read_timeout(Some(deadline - now)).map_err(io_error)?;
+            match sess.stream.read(&mut buf) {
                 Ok(0) => {
+                    sess.alive = false;
                     self.step("Plug menutup koneksi".into());
                     return self.finish_without_answer(&st, started, false);
                 }
-                Ok(n) => reader.push(&buf[..n]),
+                Ok(n) => sess.reader.push(&buf[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
                 Err(e) => {
+                    sess.alive = false;
                     self.step(format!("Koneksi putus: {e}"));
                     if st.acked {
                         return self.finish_without_answer(&st, started, false);
@@ -533,14 +572,15 @@ impl LanDevice {
         chrono::Utc::now().timestamp().to_string()
     }
 
-    fn query_unlocked(&self) -> Result<LanReply, LanError> {
+    fn query_on(&self, sess: &mut Session) -> Result<LanReply, LanError> {
+        let started = Instant::now();
         let payload = json!({
             "gwId": self.device_id,
             "devId": self.device_id,
             "uid": self.device_id,
             "t": Self::now_t(),
         });
-        match self.exchange(CMD_DP_QUERY, payload, &[CMD_DP_QUERY]) {
+        match self.exchange_on(sess, CMD_DP_QUERY, payload, &[CMD_DP_QUERY], started) {
             Err(LanError::Device(msg)) if msg.contains("unvalid") => {
                 self.step("DP_QUERY ditolak (device22), ulang lewat CONTROL_NEW".into());
                 let payload = json!({
@@ -549,10 +589,36 @@ impl LanDevice {
                     "t": Self::now_t(),
                     "dps": { "1": null },
                 });
-                self.exchange(CMD_CONTROL_NEW, payload, &[CMD_CONTROL_NEW])
+                if !sess.alive {
+                    std::thread::sleep(RECONNECT_DELAY);
+                    *sess = self.open()?;
+                }
+                self.exchange_on(sess, CMD_CONTROL_NEW, payload, &[CMD_CONTROL_NEW], started)
             }
             other => other,
         }
+    }
+
+    fn query_unlocked(&self) -> Result<LanReply, LanError> {
+        let mut sess = self.open()?;
+        self.query_on(&mut sess)
+    }
+
+    /// Verifikasi lewat koneksi yang sama; kalau plug sudah menutupnya, buka
+    /// koneksi baru sekali setelah jeda singkat.
+    fn verify_query(&self, sess: Option<&mut Session>) -> Result<LanReply, LanError> {
+        if let Some(sess) = sess {
+            if sess.alive {
+                match self.query_on(sess) {
+                    Err(e @ (LanError::ClosedEarly | LanError::Network(_))) => {
+                        self.step(format!("Koneksi pertama tidak bisa dipakai lagi ({e}), buka koneksi baru"));
+                    }
+                    other => return other,
+                }
+            }
+        }
+        std::thread::sleep(RECONNECT_DELAY);
+        self.query_unlocked()
     }
 
     /// Baca semua DPS (status ON/OFF, watt kalau device mendukung).
@@ -576,7 +642,8 @@ impl LanDevice {
             "t": Self::now_t(),
             "dps": { key.clone(): value },
         });
-        let control = self.exchange(CMD_CONTROL, payload, &[CMD_CONTROL, CMD_STATUS, CMD_CONTROL_NEW]);
+        let mut sess = self.open()?;
+        let control = self.exchange_on(&mut sess, CMD_CONTROL, payload, &[CMD_CONTROL, CMD_STATUS, CMD_CONTROL_NEW], started);
         let on_off = |b: bool| if b { "ON" } else { "OFF" };
 
         let original_err = match control {
@@ -585,13 +652,12 @@ impl LanDevice {
                     self.step(format!("Sukses: plug melaporkan DPS {key} = {}", on_off(actual)));
                     return Ok(reply);
                 }
-                Some(actual) => {
-                    return Err(LanError::Device(format!(
-                        "DPS {key} tetap {} setelah diperintah {}",
-                        on_off(actual),
-                        on_off(value)
-                    )));
-                }
+                // Bisa jadi laporan status lama yang terkirim duluan: pastikan dulu.
+                Some(actual) => Some(LanError::Device(format!(
+                    "DPS {key} tetap {} setelah diperintah {}",
+                    on_off(actual),
+                    on_off(value)
+                ))),
                 None => None, // ack tanpa DPS → verifikasi
             },
             // Error yang tidak bisa dibantu verifikasi.
@@ -607,7 +673,7 @@ impl LanDevice {
         };
 
         self.step("Verifikasi state lewat DP_QUERY…".into());
-        match self.query_unlocked() {
+        match self.verify_query(Some(&mut sess)) {
             Ok(q) => match q.dps.get(&key).and_then(|v| v.as_bool()) {
                 Some(actual) if actual == value => {
                     self.step(format!("Terverifikasi: DPS {key} = {}", on_off(actual)));
@@ -804,6 +870,66 @@ mod tests {
         let r = d.set_dps_bool(1, true).unwrap();
         assert!(r.verified_by_query);
         assert_eq!(r.dps.get("1"), Some(&Value::Bool(true)));
+        // CONTROL dan verifikasi lewat satu koneksi TCP yang sama.
+        assert_eq!(plug.connections(), 1);
+    }
+
+    #[test]
+    fn ciphertext_starting_with_brace_is_decrypted() {
+        // Cari JSON yang ciphertext-nya kebetulan diawali '{'.
+        // Blok AES pertama harus berubah-ubah, jadi "t" ditaruh di depan.
+        let (plain, cipher) = (100_000..400_000)
+            .map(|t| format!(r#"{{"t":{t},"dps":{{"1":true}}}}"#))
+            .map(|p| {
+                let c = aes_ecb_encrypt(&key(), p.as_bytes());
+                (p, c)
+            })
+            .find(|(_, c)| c[0] == b'{')
+            .unwrap();
+        let v = decode_body(&key(), &cipher).unwrap().unwrap();
+        assert_eq!(v, serde_json::from_str::<Value>(&plain).unwrap());
+    }
+
+    #[test]
+    fn verify_reconnects_when_plug_closes_after_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            // Koneksi 1: ack kosong lalu ditutup.
+            let (mut s, _) = listener.accept().unwrap();
+            let mut tmp = [0u8; 1024];
+            let _ = s.read(&mut tmp).unwrap();
+            s.write_all(&device_frame(CMD_CONTROL, None, false)).unwrap();
+            drop(s);
+            // Koneksi 2: jawab DP_QUERY.
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut tmp).unwrap();
+            s.write_all(&device_frame(CMD_DP_QUERY, Some(br#"{"dps":{"1":true}}"#), false)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let r = dev(port, "rc").set_dps_bool(1, true).unwrap();
+        h.join().unwrap();
+        assert!(r.verified_by_query);
+        assert_eq!(r.dps.get("1"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn stale_status_then_query_confirms() {
+        // Plug mengirim laporan lama (OFF) dulu, tapi DP_QUERY menunjukkan ON.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut tmp = [0u8; 1024];
+            let _ = s.read(&mut tmp).unwrap();
+            s.write_all(&device_frame(CMD_STATUS, Some(br#"{"dps":{"1":false}}"#), true)).unwrap();
+            let _ = s.read(&mut tmp).unwrap();
+            s.write_all(&device_frame(CMD_DP_QUERY, Some(br#"{"dps":{"1":true}}"#), false)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let r = dev(port, "st").set_dps_bool(1, true).unwrap();
+        h.join().unwrap();
+        assert!(r.verified_by_query);
     }
 
     #[test]

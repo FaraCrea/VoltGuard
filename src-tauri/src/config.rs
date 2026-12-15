@@ -239,6 +239,26 @@ pub fn migrate(cfg: &mut AppConfig) {
     }
 }
 
+/// Config dari UI tidak membawa key mentah yang gagal didekripsi (field itu
+/// tidak dikirim ke UI). Bawa dari config di memori supaya menyimpan
+/// pengaturan lain tidak menghapus key lama.
+pub fn carry_unreadable_secrets(old: &AppConfig, new: &mut AppConfig) {
+    for d in new.devices.iter_mut() {
+        if !d.local_key.trim().is_empty() {
+            continue;
+        }
+        if let Some(o) = old.devices.iter().find(|o| o.id == d.id) {
+            d.stored_key = o.stored_key.clone();
+            d.key_error = o.key_error.clone();
+        }
+    }
+    if let (Some(n), Some(o)) = (new.cloud.as_mut(), old.cloud.as_ref()) {
+        if n.access_secret.trim().is_empty() {
+            n.stored_secret = o.stored_secret.clone();
+        }
+    }
+}
+
 pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
@@ -318,4 +338,24 @@ mod tests {
         assert_eq!(cfg.devices[0].protocol_version, "3.3");
         assert_eq!(cfg.cooldown_secs, 60);
     }
+
+    #[test]
+    fn saving_from_ui_keeps_unreadable_key() {
+        let mut old = AppConfig::default();
+        old.devices.push(TuyaDevice {
+            id: "1".into(),
+            device_id: "d".into(),
+            stored_key: Some("dpapi:QUJD".into()),
+            key_error: Some("DPAPI gagal".into()),
+            ..Default::default()
+        });
+        // Bentuk config setelah bolak-balik lewat UI (JSON).
+        let json = serde_json::to_string(&old).unwrap();
+        let mut from_ui: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(from_ui.devices[0].stored_key.is_none());
+        carry_unreadable_secrets(&old, &mut from_ui);
+        assert_eq!(from_ui.devices[0].stored_key.as_deref(), Some("dpapi:QUJD"));
+        assert!(from_ui.devices[0].key_error.is_some());
+    }
+
 }

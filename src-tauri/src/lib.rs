@@ -396,9 +396,13 @@ fn get_full_state(state: tauri::State<AppState>) -> StateDto {
 }
 
 #[tauri::command]
-fn save_config(app: tauri::AppHandle, cfg: AppConfig) -> Result<(), String> {
+fn save_config(app: tauri::AppHandle, mut cfg: AppConfig) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let autostart_changed = state.config.lock().unwrap().autostart != cfg.autostart;
+    let autostart_changed = {
+        let current = state.config.lock().unwrap();
+        config::carry_unreadable_secrets(&current, &mut cfg);
+        current.autostart != cfg.autostart
+    };
     persist(&cfg)?;
     if autostart_changed {
         autostart::set_enabled(cfg.autostart)?;
