@@ -438,6 +438,71 @@ function renderActivity() {
     </div>`).join('');
 }
 
+async function toggleScheduleItemPc(id) {
+  await invoke('toggle_pc_schedule_item', { id });
+  await refreshState();
+}
+
+async function deletePcSchedule(id) {
+  await invoke('delete_pc_schedule', { id });
+  showToast('Jadwal PC dihapus');
+  await refreshState();
+}
+
+async function addPcSchedule() {
+  const action = document.getElementById('new-pcsched-action').value;
+  const time = document.getElementById('new-pcsched-time').value;
+  const days = document.getElementById('new-pcsched-days').value;
+  const labelInput = document.getElementById('new-pcsched-label');
+  const actionLabel = { shutdown: 'Shutdown', restart: 'Restart', sleep: 'Sleep' }[action];
+  const label = labelInput.value.trim() || `${actionLabel} Terjadwal`;
+  if (!time) return;
+
+  await invoke('add_pc_schedule', {
+    item: { id: Date.now(), action, time, days, label, enabled: true, warn_minutes: 0 },
+  });
+  labelInput.value = '';
+  showToast(`Jadwal ${actionLabel} pukul ${time} ditambahkan`);
+  await refreshState();
+}
+
+function renderPcSchedules() {
+  const container = document.getElementById('pc-schedule-list');
+  const schedules = state.config?.pc_schedules ?? [];
+  if (schedules.length === 0) {
+    container.innerHTML = `<div class="text-center py-5 text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">Belum ada jadwal daya PC.</div>`;
+    return;
+  }
+  const actionLabel = { shutdown: 'Shutdown', restart: 'Restart', sleep: 'Sleep' };
+  const actionColor = {
+    shutdown: 'bg-rose-50 text-rose-700 border border-rose-200/70',
+    restart: 'bg-amber-50 text-amber-700 border border-amber-200/70',
+    sleep: 'bg-sky-50 text-sky-700 border border-sky-200/70',
+  };
+  container.innerHTML = schedules.map(item => `
+    <div class="flex items-center justify-between gap-3 p-3 rounded-xl border ${item.enabled ? 'border-slate-200 bg-white' : 'border-slate-100 bg-slate-50/60 opacity-60'} transition">
+      <div class="flex items-center gap-3">
+        <span class="px-2.5 py-1 rounded-lg font-mono text-xs font-bold ${actionColor[item.action] || 'bg-slate-100 text-slate-700 border border-slate-200'}">
+          ${actionLabel[item.action] || item.action}
+        </span>
+        <div>
+          <div class="flex items-center gap-2">
+            <span class="font-mono text-sm font-bold text-slate-900">${item.time}</span>
+            <span class="text-xs font-medium text-slate-700">• ${esc(item.label)}</span>
+          </div>
+          <span class="text-[11px] text-slate-400">${esc(item.days)}</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        <input type="checkbox" ${item.enabled ? 'checked' : ''} onchange="toggleScheduleItemPc(${item.id})" class="w-4 h-4 rounded accent-slate-900 cursor-pointer" title="Aktif/Nonaktif jadwal ini" />
+        <button onclick="deletePcSchedule(${item.id})" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Hapus jadwal">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+        </button>
+      </div>
+    </div>
+  `).join('');
+}
+
 function renderSchedules() {
   const container = document.getElementById('schedule-list');
   const schedules = state.config?.schedules ?? [];
@@ -610,6 +675,7 @@ function render() {
   }
 
   renderSchedules();
+  renderPcSchedules();
   renderActivity();
 }
 
@@ -653,6 +719,9 @@ window.toggleScheduleMaster = toggleScheduleMaster;
 window.toggleScheduleItem = toggleScheduleItem;
 window.deleteScheduleItem = deleteScheduleItem;
 window.addSchedule = addSchedule;
+window.toggleScheduleItemPc = toggleScheduleItemPc;
+window.deletePcSchedule = deletePcSchedule;
+window.addPcSchedule = addPcSchedule;
 
 
 // ───────────────────────────── Diagnostik ─────────────────────────────

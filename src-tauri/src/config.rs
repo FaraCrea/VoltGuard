@@ -54,6 +54,20 @@ pub struct ScheduleItem {
     pub enabled: bool,
 }
 
+/// Jadwal aksi daya PC (bukan device Tuya) — shutdown/restart/sleep terjadwal.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PcScheduleItem {
+    pub id: u64,
+    pub action: String, // "shutdown" | "restart" | "sleep"
+    pub time: String,   // "HH:MM"
+    pub days: String,
+    pub label: String,
+    pub enabled: bool,
+    /// Beri peringatan N menit sebelum eksekusi lewat notifikasi (0 = langsung).
+    #[serde(default)]
+    pub warn_minutes: u32,
+}
+
 /// `serde(default)` supaya config lama tetap terbaca saat field baru
 /// ditambahkan (sebelumnya config gagal parse → reset ke default → daftar
 /// device hilang saat disimpan ulang).
@@ -75,6 +89,8 @@ pub struct AppConfig {
     pub schedule_enabled: bool,
     pub battery_priority_guard: bool,
     pub schedules: Vec<ScheduleItem>,
+    #[serde(default)]
+    pub pc_schedules: Vec<PcScheduleItem>,
 }
 
 impl Default for AppConfig {
@@ -93,6 +109,7 @@ impl Default for AppConfig {
             schedule_enabled: true,
             battery_priority_guard: true,
             schedules: vec![],
+            pc_schedules: vec![],
         }
     }
 }

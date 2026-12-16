@@ -169,6 +169,17 @@ pub fn evaluate_schedule(
     }
 }
 
+/// Cari jadwal PC (shutdown/restart/sleep) yang cocok persis di menit ini.
+pub fn matching_pc_schedule<'a>(
+    cfg: &'a AppConfig,
+    now_hhmm: &str,
+    weekday: Weekday,
+) -> Option<&'a crate::config::PcScheduleItem> {
+    cfg.pc_schedules
+        .iter()
+        .find(|s| s.enabled && s.time == now_hhmm && day_matches(&s.days, weekday))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

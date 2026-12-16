@@ -468,6 +468,26 @@ async fn run_automation(
     reports
 }
 
+/// Jalankan aksi daya PC terjadwal (shutdown/restart/sleep). Dipanggil dari
+/// tick 1x per menit saat jadwal cocok.
+fn execute_pc_action(action: &str) {
+    use std::process::Command;
+    let result = match action {
+        "shutdown" => Command::new("shutdown").args(["/s", "/t", "0"]).spawn(),
+        "restart" => Command::new("shutdown").args(["/r", "/t", "0"]).spawn(),
+        "sleep" => Command::new("rundll32.exe")
+            .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+            .spawn(),
+        other => {
+            log::warn!("[PC] aksi jadwal tidak dikenal: {other}");
+            return;
+        }
+    };
+    if let Err(e) = result {
+        log::warn!("[PC] gagal eksekusi aksi '{action}': {e}");
+    }
+}
+
 fn spawn_automation_tick(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_minute = String::new();
@@ -486,12 +506,26 @@ fn spawn_automation_tick(app: tauri::AppHandle) {
                 }
             }
 
+            let now = chrono::Local::now();
+            let now_hhmm = now.format("%H:%M").to_string();
+            let is_new_minute = now_hhmm != last_minute;
+            last_minute = now_hhmm.clone();
+            let minute = is_new_minute.then(|| (now_hhmm, now.weekday()));
+
+            if let Some((hhmm, weekday)) = &minute {
+                let matched = {
+                    let state = app.state::<AppState>();
+                    let cfg = state.config.lock().unwrap();
+                    scheduler::matching_pc_schedule(&cfg, hhmm, *weekday)
+                        .map(|s| (s.action.clone(), s.label.clone()))
+                };
+                if let Some((action, label)) = matched {
+                    log::warn!("[PC] Jadwal '{label}' terpicu: {action}");
+                    execute_pc_action(&action);
+                }
+            }
+
             if let Some(battery) = battery {
-                let now = chrono::Local::now();
-                let now_hhmm = now.format("%H:%M").to_string();
-                let is_new_minute = now_hhmm != last_minute;
-                last_minute = now_hhmm.clone();
-                let minute = is_new_minute.then(|| (now_hhmm, now.weekday()));
                 let reports = run_automation(&app, &battery, false, minute).await;
                 if battery.simulated {
                     let state = app.state::<AppState>();
@@ -922,6 +956,31 @@ fn toggle_schedule_item(state: tauri::State<AppState>, id: u64) -> Result<(), St
     persist(&cfg)
 }
 
+#[tauri::command]
+fn add_pc_schedule(app: tauri::AppHandle, item: config::PcScheduleItem) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut cfg = state.config.lock().unwrap();
+    cfg.pc_schedules.push(item);
+    cfg.pc_schedules.sort_by(|a, b| a.time.cmp(&b.time));
+    persist(&cfg)
+}
+
+#[tauri::command]
+fn delete_pc_schedule(state: tauri::State<AppState>, id: u64) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    cfg.pc_schedules.retain(|s| s.id != id);
+    persist(&cfg)
+}
+
+#[tauri::command]
+fn toggle_pc_schedule_item(state: tauri::State<AppState>, id: u64) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    if let Some(s) = cfg.pc_schedules.iter_mut().find(|s| s.id == id) {
+        s.enabled = !s.enabled;
+    }
+    persist(&cfg)
+}
+
 
 // ───────────────────────────── Diagnostik ─────────────────────────────
 
@@ -1178,6 +1237,9 @@ pub fn run() {
             add_schedule,
             delete_schedule,
             toggle_schedule_item,
+            add_pc_schedule,
+            delete_pc_schedule,
+            toggle_pc_schedule_item,
             diag_summary,
             diag_tcp,
             diag_query,
