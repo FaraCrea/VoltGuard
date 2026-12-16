@@ -1,5 +1,6 @@
 mod autostart;
 mod battery_monitor;
+mod battery_source;
 mod config;
 mod devices;
 mod log_rotate;
@@ -12,7 +13,8 @@ mod tuya;
 use battery_monitor::BatteryStatus;
 use chrono::Datelike;
 use config::{AppConfig, CloudConfig, ScheduleItem, TuyaDevice};
-use scheduler::{Decision, RuntimeState};
+use battery_source::BatterySource;
+use scheduler::{Decision, RuleMode, RuntimeState};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -31,7 +33,39 @@ struct AppState {
     battery: Mutex<Option<BatteryStatus>>,
     runtime: Mutex<RuntimeState>,
     activity: Mutex<VecDeque<LogEntry>>,
+    /// Simulasi baterai dari tab Diagnostik (sumber baterai bersama).
+    sim: Mutex<battery_source::SimBattery>,
+    /// Hasil evaluasi terakhir saat simulasi aktif (untuk panel).
+    sim_reports: Mutex<Vec<EvalReport>>,
 }
+
+/// Hasil satu evaluasi otomatisasi untuk satu device.
+#[derive(Serialize, Clone, Default)]
+struct EvalReport {
+    time: String,
+    device_name: String,
+    percent: u8,
+    simulated: bool,
+    /// "ON" | "OFF" | "-"
+    decision: String,
+    reason: String,
+    sent: bool,
+    ok: Option<bool>,
+    result: String,
+    plug_state: Option<bool>,
+    steps: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct SimStatus {
+    enabled: bool,
+    percent: u8,
+    charging: bool,
+    remaining_secs: u64,
+    reports: Vec<EvalReport>,
+}
+
+const SIM_EVENT: &str = "voltguard-sim";
 
 #[derive(Serialize, Clone)]
 struct LogEntry {
@@ -58,6 +92,7 @@ struct DeviceRuntimeDto {
 #[derive(Serialize, Clone)]
 struct StateDto {
     battery: Option<BatteryStatus>,
+    sim: SimStatus,
     config: AppConfig,
     devices_runtime: Vec<DeviceRuntimeDto>,
     activity: Vec<LogEntry>,
@@ -93,7 +128,7 @@ fn build_state_dto(state: &AppState) -> StateDto {
         })
         .collect();
 
-    StateDto { battery, config: cfg, devices_runtime, activity }
+    StateDto { battery, sim: sim_status(state), config: cfg, devices_runtime, activity }
 }
 
 fn emit_state(app: &tauri::AppHandle) {
@@ -198,6 +233,10 @@ async fn switch_device_traced(
         Err(e) => {
             entry.last_failure_at = Some(Instant::now());
             entry.online = false;
+            // Perintah gagal ≠ plug tidak berubah: plug kadang sudah menjalankan
+            // perintah walau balasannya tidak terbaca. Jangan pakai state lama
+            // untuk toggle berikutnya; pemanggil membaca ulang lewat DP_QUERY.
+            entry.plug_on = None;
             entry.last_error = e.clone();
             entry.last_action = format!("Gagal {onoff}: {reason}");
         }
@@ -213,15 +252,6 @@ async fn switch_device_traced(
     }
     emit_state(app);
     result
-}
-
-async fn apply_decision(app: &tauri::AppHandle, device_id: &str, decision: Decision, reason: &str) {
-    let target = match decision {
-        Decision::TurnOn => true,
-        Decision::TurnOff => false,
-        Decision::None => return,
-    };
-    let _ = switch_device(app, device_id, target, reason, None).await;
 }
 
 /// Baca status asli plug. Kalau berubah tanpa perintah dari VoltGuard
@@ -292,18 +322,162 @@ fn needs_sync(app: &tauri::AppHandle, device_id: &str) -> bool {
     }
 }
 
+/// Satu-satunya sumber level baterai untuk otomatisasi: nilai slider
+/// simulasi kalau aktif, selain itu baterai asli Windows.
+fn current_battery(app: &tauri::AppHandle) -> Option<BatteryStatus> {
+    let real = battery_monitor::read_battery_status();
+    let state = app.state::<AppState>();
+    let (expired, reading) = {
+        let mut sim = state.sim.lock().unwrap();
+        let expired = sim.expire_if_needed(Instant::now());
+        (expired, sim.read(real.as_ref().map(|b| (b.percent, b.is_charging))))
+    };
+    if expired {
+        log::info!("[SIM] simulasi baterai mati otomatis setelah 10 menit, kembali ke baterai asli");
+        log_activity(app, "Simulasi", "Simulasi baterai selesai (10 menit), kembali ke baterai asli", true);
+    }
+    let battery = match reading {
+        Some(r) if r.source == BatterySource::Simulated => Some(BatteryStatus {
+            percent: r.percent,
+            is_charging: r.charging,
+            ac_online: r.charging,
+            estimated_minutes_remaining: None,
+            simulated: true,
+        }),
+        _ => real,
+    };
+    *state.battery.lock().unwrap() = battery.clone();
+    if expired {
+        let _ = app.emit(SIM_EVENT, sim_status(&state));
+    }
+    battery
+}
+
+fn sim_status(state: &AppState) -> SimStatus {
+    let sim = state.sim.lock().unwrap();
+    SimStatus {
+        enabled: sim.enabled(),
+        percent: sim.percent(),
+        charging: sim.charging(),
+        remaining_secs: sim.remaining_secs(Instant::now()),
+        reports: state.sim_reports.lock().unwrap().clone(),
+    }
+}
+
+/// Supaya tick dan slider simulasi tidak mengirim perintah bersamaan.
+fn automation_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Evaluasi otomatisasi untuk semua device dengan satu bacaan baterai.
+/// Dipakai tick biasa dan slider simulasi (jalur yang sama).
+async fn run_automation(
+    app: &tauri::AppHandle,
+    battery: &BatteryStatus,
+    user_action: bool,
+    schedule_minute: Option<(String, chrono::Weekday)>,
+) -> Vec<EvalReport> {
+    let _guard = automation_lock().lock().await;
+    let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+    let sim = battery.simulated;
+    let mode = if sim { RuleMode::Simulated { user_action } } else { RuleMode::Normal };
+    let pct = battery.percent;
+    let mut reports = Vec::new();
+
+    for device in &cfg.devices {
+        let id = &device.id;
+        let (decision, reason) = {
+            let state = app.state::<AppState>();
+            let runtime = state.runtime.lock().unwrap();
+            let default = scheduler::DeviceRuntime::default();
+            let dr = runtime.devices.get(id).unwrap_or(&default);
+            scheduler::explain_battery_rule(&cfg, dr, pct, cfg.auto_active, mode)
+        };
+        let mut report = EvalReport {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            device_name: device.name.clone(),
+            percent: pct,
+            simulated: sim,
+            decision: "-".into(),
+            reason,
+            ..Default::default()
+        };
+        let mut target = match decision {
+            Decision::TurnOn => Some(true),
+            Decision::TurnOff => Some(false),
+            Decision::None => None,
+        };
+        let mut why = if sim { format!("Simulasi baterai {pct}%") } else { format!("Baterai {pct}%") };
+        if target.is_none() {
+            if let Some((hhmm, weekday)) = &schedule_minute {
+                let d = scheduler::evaluate_schedule(&cfg, id, hhmm, *weekday, pct);
+                if d != Decision::None {
+                    target = Some(d == Decision::TurnOn);
+                    why = format!("Jadwal {hhmm}");
+                    report.reason = format!("jadwal {hhmm}");
+                }
+            }
+        }
+
+        if let Some(on) = target {
+            report.decision = if on { "ON" } else { "OFF" }.into();
+            report.sent = true;
+            let trace = sim.then(tuya::lan::Trace::default);
+            match switch_device_traced(app, id, on, &why, None, trace.clone()).await {
+                Ok(o) => {
+                    report.ok = Some(true);
+                    report.plug_state = o.state;
+                    report.result = format!(
+                        "berhasil via {}{}",
+                        o.via.to_uppercase(),
+                        o.latency_ms.map(|ms| format!(", {ms} ms")).unwrap_or_default()
+                    );
+                }
+                Err(e) => {
+                    report.ok = Some(false);
+                    report.result = e;
+                    // Perintah gagal: baca ulang state asli plug (DP_QUERY).
+                    sync_device(app, id).await;
+                    let state = app.state::<AppState>();
+                    report.plug_state = state.runtime.lock().unwrap().devices.get(id).and_then(|r| r.plug_on);
+                }
+            }
+            if let Some(t) = &trace {
+                report.steps = take_steps(t);
+            }
+        }
+
+        if sim {
+            let state_txt = match report.plug_state {
+                Some(true) => "ON",
+                Some(false) => "OFF",
+                None => "tidak diketahui",
+            };
+            if report.sent {
+                log::info!(
+                    "[SIM] {}: baterai {pct}% → kirim {} ({}); hasil: {}; state plug: {state_txt}",
+                    device.name, report.decision, report.reason, report.result
+                );
+            } else {
+                log::info!("[SIM] {}: baterai {pct}% → tidak ada aksi ({})", device.name, report.reason);
+            }
+        }
+        reports.push(report);
+    }
+    reports
+}
+
 fn spawn_automation_tick(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last_minute = String::new();
         loop {
-            let battery = battery_monitor::read_battery_status();
-            *app.state::<AppState>().battery.lock().unwrap() = battery.clone();
+            let battery = current_battery(&app);
 
-            let (cfg, device_ids) = {
+            let device_ids = {
                 let state = app.state::<AppState>();
-                let cfg = state.config.lock().unwrap().clone();
-                let ids = cfg.devices.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
-                (cfg, ids)
+                let cfg = state.config.lock().unwrap();
+                cfg.devices.iter().map(|d| d.id.clone()).collect::<Vec<_>>()
             };
 
             for id in &device_ids {
@@ -317,25 +491,12 @@ fn spawn_automation_tick(app: tauri::AppHandle) {
                 let now_hhmm = now.format("%H:%M").to_string();
                 let is_new_minute = now_hhmm != last_minute;
                 last_minute = now_hhmm.clone();
-
-                for id in &device_ids {
-                    let decision = {
-                        let state = app.state::<AppState>();
-                        let runtime = state.runtime.lock().unwrap();
-                        let default = scheduler::DeviceRuntime::default();
-                        let dr = runtime.devices.get(id).unwrap_or(&default);
-                        scheduler::evaluate_battery_rule(&cfg, dr, battery.percent, cfg.auto_active)
-                    };
-                    if decision != Decision::None {
-                        apply_decision(&app, id, decision, &format!("Baterai {}%", battery.percent)).await;
-                        continue;
-                    }
-                    if is_new_minute {
-                        let d = scheduler::evaluate_schedule(&cfg, id, &now_hhmm, now.weekday(), battery.percent);
-                        if d != Decision::None {
-                            apply_decision(&app, id, d, &format!("Jadwal {now_hhmm}")).await;
-                        }
-                    }
+                let minute = is_new_minute.then(|| (now_hhmm, now.weekday()));
+                let reports = run_automation(&app, &battery, false, minute).await;
+                if battery.simulated {
+                    let state = app.state::<AppState>();
+                    *state.sim_reports.lock().unwrap() = reports;
+                    let _ = app.emit(SIM_EVENT, sim_status(&state));
                 }
             }
 
@@ -540,17 +701,83 @@ async fn test_device_connection(device: TuyaDevice) -> Result<TestResult, String
 #[tauri::command]
 async fn set_plug(app: tauri::AppHandle, device_id: String, on: bool) -> Result<(), String> {
     let mins = app.state::<AppState>().config.lock().unwrap().override_minutes;
-    switch_device(&app, &device_id, on, "Manual", Some(mins)).await
+    let res = switch_device(&app, &device_id, on, "Manual", Some(mins)).await;
+    if res.is_err() {
+        // Perintah gagal: tetap baca state asli supaya tombol tidak memakai nilai basi.
+        sync_device(&app, &device_id).await;
+    }
+    res
 }
 
+/// Toggle selalu dari state terbaru plug (DP_QUERY dulu), bukan state lama di UI.
 #[tauri::command]
 async fn toggle_plug_manual(app: tauri::AppHandle, device_id: String) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let mut runtime = state.runtime.lock().unwrap();
+        if let Some(r) = runtime.devices.get_mut(&device_id) {
+            r.last_failure_at = None;
+        }
+    }
+    sync_device(&app, &device_id).await;
     let current = {
         let state = app.state::<AppState>();
         let runtime = state.runtime.lock().unwrap();
-        runtime.devices.get(&device_id).and_then(|r| r.plug_on).unwrap_or(false)
+        runtime.devices.get(&device_id).and_then(|r| r.plug_on)
     };
-    set_plug(app, device_id, !current).await
+    match current {
+        Some(on) => set_plug(app, device_id, !on).await,
+        None => Err("Status plug belum terbaca. Pakai tombol ON atau OFF.".into()),
+    }
+}
+
+/// Atur simulasi baterai dari tab Diagnostik lalu langsung evaluasi
+/// otomatisasi lewat jalur yang sama dengan baterai asli.
+#[tauri::command]
+async fn set_simulated_battery(app: tauri::AppHandle, enabled: bool, percent: u8, charging: bool) -> Result<SimStatus, String> {
+    let percent = percent.min(100);
+    let was_enabled = {
+        let state = app.state::<AppState>();
+        let mut sim = state.sim.lock().unwrap();
+        let was = sim.enabled();
+        if enabled {
+            sim.set(true, percent, charging);
+        } else {
+            sim.disable();
+        }
+        was
+    };
+    if enabled {
+        log::info!("[SIM] slider: baterai {percent}%, {}", if charging { "mengisi" } else { "pakai baterai" });
+        if !was_enabled {
+            log_activity(&app, "Simulasi", format!("Simulasi baterai aktif ({percent}%)"), true);
+        }
+    } else if was_enabled {
+        log::info!("[SIM] simulasi dimatikan, evaluasi ulang dengan baterai asli");
+        log_activity(&app, "Simulasi", "Simulasi baterai dimatikan, kembali ke baterai asli", true);
+    }
+
+    if let Some(battery) = current_battery(&app) {
+        let reports = run_automation(&app, &battery, true, None).await;
+        if !battery.simulated && was_enabled && !enabled {
+            for r in &reports {
+                log::info!("[SIM] setelah simulasi: {} baterai asli {}% → {}", r.device_name, r.percent, if r.sent { r.result.as_str() } else { r.reason.as_str() });
+            }
+        }
+        if battery.simulated || was_enabled {
+            *app.state::<AppState>().sim_reports.lock().unwrap() = reports;
+        }
+    }
+    let state = app.state::<AppState>();
+    let status = sim_status(&state);
+    let _ = app.emit(SIM_EVENT, status.clone());
+    emit_state(&app);
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_sim_status(state: tauri::State<AppState>) -> SimStatus {
+    sim_status(&state)
 }
 
 #[tauri::command]
@@ -802,6 +1029,9 @@ async fn diag_control(app: tauri::AppHandle, device_id: String, on: bool) -> Res
     let mins = app.state::<AppState>().config.lock().unwrap().override_minutes;
     let trace = tuya::lan::Trace::default();
     let res = switch_device_traced(&app, &device_id, on, "Diagnostik", Some(mins), Some(trace.clone())).await;
+    if res.is_err() {
+        sync_device(&app, &device_id).await;
+    }
     let onoff = if on { "ON" } else { "OFF" };
     Ok(match res {
         Ok(o) => DiagResult {
@@ -925,6 +1155,8 @@ pub fn run() {
             battery: Mutex::new(battery_monitor::read_battery_status()),
             runtime: Mutex::new(RuntimeState::default()),
             activity: Mutex::new(VecDeque::new()),
+            sim: Mutex::new(battery_source::SimBattery::default()),
+            sim_reports: Mutex::new(Vec::new()),
         })
         .invoke_handler(tauri::generate_handler![
             battery_monitor::get_battery_status,
@@ -938,6 +1170,8 @@ pub fn run() {
             test_device_connection,
             set_plug,
             toggle_plug_manual,
+            set_simulated_battery,
+            get_sim_status,
             refresh_device,
             resume_automation,
             cloud_import,
@@ -969,6 +1203,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // Simulasi baterai hanya selama jendela terbuka.
+                let state = window.app_handle().state::<AppState>();
+                if state.sim.lock().unwrap().disable() {
+                    state.sim_reports.lock().unwrap().clear();
+                    log::info!("[SIM] jendela ditutup, simulasi baterai dimatikan; tick berikutnya memakai baterai asli");
+                }
                 // Minimize ke tray alih-alih keluar, supaya otomatisasi tetap jalan.
                 window.hide().ok();
                 api.prevent_close();

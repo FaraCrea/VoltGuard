@@ -39,6 +39,14 @@ Tuya berdasarkan persentase baterai laptop & jadwal harian.
 - Pengaturan DPS per perangkat (lampu = 20) sebelumnya diabaikan.
 - Filter hari di jadwal sebelumnya diabaikan.
 - Config lama yang gagal dibaca sebelumnya diganti default → daftar perangkat hilang.
+- **Balasan STATUS v3.3 terbaca sebagai "key salah" (bad_key).** 12 byte
+  setelah `"3.3"` berisi nomor urut dari plug (mis. `000000000000b2e900000001`),
+  bukan nol. Parser lama hanya membuang header kalau 12 byte itu nol, jadi
+  ciphertext ikut header dan dekripsi gagal padahal plug sudah menjalankan
+  perintah. Kini 15 byte header selalu dibuang tanpa memeriksa isinya.
+- **OFF harus ditekan berkali-kali.** Setelah perintah gagal, UI memakai state
+  lama. Kini setiap perintah diikuti DP_QUERY, toggle membaca state plug dulu,
+  dan kalau state belum diketahui muncul dua tombol ON dan OFF.
 
 ## Keterbatasan saat ini
 
@@ -106,6 +114,7 @@ Installer (NSIS/MSI) ada di `src-tauri/target/release/bundle/`.
 | `autostart.rs` | Jalan otomatis saat login Windows |
 | `devices.rs` | Orkestrasi LAN-dulu-baru-Cloud per device |
 | `scheduler.rs` | Logika murni: aturan baterai, cooldown, jadwal |
+| `battery_source.rs` | Satu sumber level baterai: asli atau simulasi |
 | `power_events.rs` | Hook `WM_POWERBROADCAST` (Sleep/Shutdown) |
 | `tray_manager.rs` | System tray icon & menu |
 | `config.rs` | Load/save config JSON + enkripsi DPAPI |
@@ -128,6 +137,20 @@ langsung dengan filter level, Salin, Ekspor log, Buka folder.
 Kode error LAN yang muncul di toast/log: `connection_refused`, `connect_timeout`,
 `reply_timeout`, `network`, `bad_crc`, `bad_key`, `closed_early`,
 `device_error`, `unrecognized_reply`, `invalid_key`, `unsupported_version`.
+
+### Simulasi baterai (plug asli ikut ON/OFF)
+
+Di tab Diagnostik, nyalakan **Mode Simulasi Baterai**, geser slider 0-100%,
+lalu lepas. Nilai itu masuk ke loop otomatisasi yang sama dengan baterai asli:
+ON saat ≤ batas ON, OFF saat ≥ batas OFF, jadwal tetap berlaku. Cooldown dan
+Tahan Manual dilewati, tapi jarak antar perintah minimal 2 detik. Panel
+menampilkan tiap evaluasi (level, alasan, perintah, hasil, state plug dari
+DP_QUERY) dan log memakai tag `[SIM]`. Simulasi mati sendiri setelah 10 menit
+tanpa perubahan atau saat jendela ditutup, lalu kembali ke baterai asli.
+
+Catatan: slider batas ON/OFF di tab Baterai hanya mengubah batas, bukan level
+baterai, dan sebelumnya baru berlaku di tick berikutnya serta tertahan cooldown.
+Pilihan Mengisi/Pakai baterai hanya untuk tampilan; aturan memakai persen saja.
 
 ### Mode simulasi (tanpa plug asli)
 

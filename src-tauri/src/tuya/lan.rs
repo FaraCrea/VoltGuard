@@ -604,6 +604,21 @@ impl LanDevice {
         self.query_on(&mut sess)
     }
 
+    /// DP_QUERY tambahan di koneksi yang masih terbuka; kegagalannya tidak
+    /// membatalkan hasil CONTROL yang sudah terkonfirmasi.
+    fn query_on_alive(&self, sess: &mut Session) -> Option<LanReply> {
+        if !sess.alive {
+            return None;
+        }
+        match self.query_on(sess) {
+            Ok(q) => Some(q),
+            Err(e) => {
+                self.step(format!("DP_QUERY setelah CONTROL tidak terbaca ({e}), pakai balasan CONTROL"));
+                None
+            }
+        }
+    }
+
     /// Verifikasi lewat koneksi yang sama; kalau plug sudah menutupnya, buka
     /// koneksi baru sekali setelah jeda singkat.
     fn verify_query(&self, sess: Option<&mut Session>) -> Result<LanReply, LanError> {
@@ -649,8 +664,25 @@ impl LanDevice {
         let original_err = match control {
             Ok(reply) => match reply.dps.get(&key).and_then(|v| v.as_bool()) {
                 Some(actual) if actual == value => {
-                    self.step(format!("Sukses: plug melaporkan DPS {key} = {}", on_off(actual)));
-                    return Ok(reply);
+                    self.step(format!("Plug melaporkan DPS {key} = {}, cek ulang lewat DP_QUERY…", on_off(actual)));
+                    // Selalu baca state terbaru dari plug supaya UI tidak memakai state basi.
+                    return Ok(match self.query_on_alive(&mut sess) {
+                        Some(q) => match q.dps.get(&key).and_then(|v| v.as_bool()) {
+                            Some(now) if now != value => {
+                                return Err(LanError::Device(format!(
+                                    "DP_QUERY menunjukkan DPS {key} = {} setelah diperintah {}",
+                                    on_off(now),
+                                    on_off(value)
+                                )));
+                            }
+                            Some(_) => {
+                                self.step(format!("Terverifikasi: DPS {key} = {}", on_off(value)));
+                                LanReply { dps: q.dps, latency_ms: elapsed_ms(started), reply_cmd: reply.reply_cmd, verified_by_query: true }
+                            }
+                            None => reply,
+                        },
+                        None => reply,
+                    });
                 }
                 // Bisa jadi laporan status lama yang terkirim duluan: pastikan dulu.
                 Some(actual) => Some(LanError::Device(format!(
@@ -722,7 +754,9 @@ mod tests {
         let mut payload = 0u32.to_be_bytes().to_vec();
         if let Some(b) = json_body {
             if with_header {
-                payload.extend_from_slice(&frame::version_header("3.3"));
+                let mut h = frame::version_header("3.3");
+                h[9..15].copy_from_slice(&[0xb2, 0xe9, 0, 0, 0, 1]);
+                payload.extend_from_slice(&h);
             }
             payload.extend_from_slice(&aes_ecb_encrypt(&key(), b));
         }

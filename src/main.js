@@ -211,15 +211,128 @@ async function toggleAutomation() {
   await refreshState();
 }
 
+// Selama perintah berjalan, tombol ON/OFF dikunci supaya tidak terkirim dobel.
+let plugBusy = false;
+
+function setPlugBusy(busy) {
+  plugBusy = busy;
+  for (const id of ['manual-btn', 'manual-on-btn', 'manual-off-btn']) {
+    document.getElementById(id).disabled = busy || !primaryDeviceId();
+  }
+  document.getElementById('manual-busy').style.display = busy ? '' : 'none';
+}
+
+// Backend membaca state terbaru plug (DP_QUERY) dulu, baru membalik.
 async function togglePlugManual() {
   const id = primaryDeviceId();
   if (!id) return showToast('Belum ada perangkat dikonfigurasi');
+  if (plugBusy) return;
+  setPlugBusy(true);
   try {
-    const rt = state.devices_runtime.find(d => d.device_id === id);
-    await invoke('set_plug', { deviceId: id, on: !(rt?.plug_on) });
+    await invoke('toggle_plug_manual', { deviceId: id });
   } catch (e) {
     showToast(`Gagal: ${e}`, true);
+  } finally {
+    setPlugBusy(false);
+    await refreshState();
   }
+}
+
+async function setPlugManual(on) {
+  const id = primaryDeviceId();
+  if (!id) return showToast('Belum ada perangkat dikonfigurasi');
+  if (plugBusy) return;
+  setPlugBusy(true);
+  try {
+    await invoke('set_plug', { deviceId: id, on });
+  } catch (e) {
+    showToast(`Gagal: ${e}`, true);
+  } finally {
+    setPlugBusy(false);
+    await refreshState();
+  }
+}
+
+// ── Simulasi baterai (tab Diagnostik) ──
+let simDragging = false;
+let simBusy = false;
+
+function simSliderInput(v) {
+  simDragging = true;
+  document.getElementById('sim-value').textContent = `${v}%`;
+}
+
+async function applyBatterySim() {
+  simDragging = false;
+  const enabled = document.getElementById('sim-enabled').checked;
+  const percent = parseInt(document.getElementById('sim-slider').value, 10);
+  const charging = document.getElementById('sim-charging-yes').checked;
+  simBusy = true;
+  setSimControls(enabled);
+  try {
+    const sim = await invoke('set_simulated_battery', { enabled, percent, charging });
+    state.sim = sim;
+  } catch (e) {
+    showToast(`Simulasi gagal: ${e}`, true);
+  } finally {
+    simBusy = false;
+    await refreshState();
+  }
+}
+
+async function stopBatterySim() {
+  document.getElementById('sim-enabled').checked = false;
+  await applyBatterySim();
+}
+
+function setSimControls(enabled) {
+  document.getElementById('sim-controls').classList.toggle('opacity-50', !enabled);
+  for (const id of ['sim-slider', 'sim-charging-yes', 'sim-charging-no']) {
+    document.getElementById(id).disabled = !enabled;
+  }
+}
+
+function renderSim(sim) {
+  if (!sim) return;
+  const banner = document.getElementById('sim-banner');
+  banner.style.display = sim.enabled ? 'flex' : 'none';
+  const mins = Math.max(1, Math.ceil(sim.remaining_secs / 60));
+  const left = sim.enabled ? `Mati sendiri dalam ±${mins} menit.` : '';
+  document.getElementById('sim-banner-left').textContent = left;
+  document.getElementById('sim-left').textContent = left;
+
+  if (!simBusy) {
+    document.getElementById('sim-enabled').checked = sim.enabled;
+    setSimControls(sim.enabled);
+    if (sim.enabled && !simDragging) {
+      document.getElementById('sim-slider').value = sim.percent;
+      document.getElementById('sim-value').textContent = `${sim.percent}%`;
+      document.getElementById(sim.charging ? 'sim-charging-yes' : 'sim-charging-no').checked = true;
+    }
+  }
+
+  const box = document.getElementById('sim-reports');
+  const reports = sim.reports || [];
+  if (!reports.length) {
+    box.innerHTML = sim.enabled ? '<div class="text-slate-500">Belum ada evaluasi.</div>' : '';
+    return;
+  }
+  box.innerHTML = reports.map(r => {
+    const plug = r.plug_state === true ? 'ON' : r.plug_state === false ? 'OFF' : 'tidak diketahui';
+    const tone = !r.sent ? 'border-slate-200 bg-slate-50' : r.ok ? 'border-emerald-200 bg-emerald-50' : 'border-rose-200 bg-rose-50';
+    const src = r.simulated ? 'simulasi' : 'baterai asli';
+    const action = r.sent
+      ? `Kirim <b>${esc(r.decision)}</b> → ${esc(r.result)} · state plug (query): <b>${esc(plug)}</b>`
+      : 'Tidak ada aksi';
+    const steps = (r.steps || []).length
+      ? `<details class="mt-1"><summary class="cursor-pointer text-slate-500">Langkah (${r.steps.length})</summary><ol class="list-decimal ml-5 font-mono text-[10.5px] break-all">${r.steps.map(x => `<li>${esc(x)}</li>`).join('')}</ol></details>`
+      : '';
+    return `<div class="rounded-lg border ${tone} p-2">
+      <div class="flex justify-between gap-2"><span class="font-semibold text-slate-900">${esc(r.device_name)} · ${r.percent}% (${src})</span><span class="text-slate-400 font-mono">${esc(r.time)}</span></div>
+      <div class="text-slate-700">Alasan: ${esc(r.reason)}</div>
+      <div class="text-slate-700">${action}</div>${steps}
+    </div>`;
+  }).join('');
 }
 
 async function setThreshold(type, val) {
@@ -393,7 +506,12 @@ function render() {
     healthMeta.textContent = battery.estimated_minutes_remaining != null
       ? `${Math.round(battery.estimated_minutes_remaining)} menit lagi`
       : '';
-    if (battery.is_charging) {
+    if (battery.simulated) {
+      badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-50 text-amber-800 border border-amber-300';
+      badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>Simulasi · ${battery.is_charging ? 'Mengisi' : 'Baterai'}`;
+      bar.className = 'h-full bg-amber-500 rounded-full transition-all duration-300';
+      subtext.textContent = `Nilai simulasi dari tab Diagnostik (ON ≤ ${cfg.min_limit}%, OFF ≥ ${cfg.max_limit}%)`;
+    } else if (battery.is_charging) {
       badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200/60';
       badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>Mengisi Daya`;
       bar.className = 'h-full bg-emerald-500 rounded-full transition-all duration-300';
@@ -433,7 +551,14 @@ function render() {
   const overrideBadge = document.getElementById('override-badge');
   const lastAction = document.getElementById('plug-last-action');
 
-  manualBtn.disabled = !device;
+  manualBtn.disabled = !device || plugBusy;
+  const pair = document.getElementById('manual-pair');
+  const unknown = !!device && !!runtime && !runtime.state_known;
+  // Status belum diketahui → dua tombol terpisah, bukan toggle yang menebak.
+  pair.style.display = unknown ? 'flex' : 'none';
+  manualBtn.style.display = unknown ? 'none' : '';
+  document.getElementById('manual-on-btn').disabled = plugBusy;
+  document.getElementById('manual-off-btn').disabled = plugBusy;
 
   const errEl = document.getElementById('plug-error');
   document.getElementById('resume-btn').classList.toggle('hidden', !runtime?.manual_override_active);
@@ -504,6 +629,7 @@ function showToast(msg, isError = false) {
 async function refreshState() {
   state = await invoke('get_full_state');
   render();
+  renderSim(state.sim);
 }
 
 window.switchTab = switchTab;
@@ -663,6 +789,10 @@ async function diagRun(kind) {
 }
 
 window.diagRun = diagRun;
+window.setPlugManual = setPlugManual;
+window.simSliderInput = simSliderInput;
+window.applyBatterySim = applyBatterySim;
+window.stopBatterySim = stopBatterySim;
 window.renderLiveLog = renderLiveLog;
 window.copyLog = copyLog;
 window.exportLog = exportLog;
@@ -673,6 +803,12 @@ listen('voltguard-log', (event) => appendLog(event.payload));
 listen('voltguard-state', (event) => {
   state = event.payload;
   render();
+  renderSim(state.sim);
+});
+
+listen('voltguard-sim', (event) => {
+  state.sim = event.payload;
+  renderSim(state.sim);
 });
 
 refreshState();

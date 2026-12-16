@@ -50,24 +50,82 @@ fn in_backoff(runtime: &DeviceRuntime) -> bool {
     matches!(runtime.last_failure_at, Some(t) if t.elapsed() < FAILURE_BACKOFF)
 }
 
-/// Evaluasi aturan baterai, dipanggil tiap tick oleh background loop.
-pub fn evaluate_battery_rule(cfg: &AppConfig, runtime: &DeviceRuntime, battery_percent: u8, auto_active: bool) -> Decision {
-    if !auto_active || override_is_active(runtime) || in_backoff(runtime) {
-        return Decision::None;
+/// Dari mana level baterai datang dan siapa yang memicu evaluasi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleMode {
+    /// Baterai asli: cooldown, Tahan Manual dan jeda setelah gagal berlaku.
+    Normal,
+    /// Baterai simulasi (tes ON/OFF): cooldown dan Tahan Manual dilewati,
+    /// tapi tetap minimal [`SIM_MIN_GAP`] antar perintah. `user_action` =
+    /// dipicu slider; evaluasi tick biasa tetap menghormati jeda setelah gagal.
+    Simulated { user_action: bool },
+}
+
+/// Jarak minimal antar perintah di mode simulasi baterai.
+pub const SIM_MIN_GAP: Duration = Duration::from_secs(2);
+
+fn last_command_at(runtime: &DeviceRuntime) -> Option<Instant> {
+    [runtime.last_switch_at, runtime.last_attempt_at].into_iter().flatten().max()
+}
+
+/// Evaluasi aturan baterai beserta alasannya (untuk panel Diagnostik & log).
+pub fn explain_battery_rule(
+    cfg: &AppConfig,
+    runtime: &DeviceRuntime,
+    battery_percent: u8,
+    auto_active: bool,
+    mode: RuleMode,
+) -> (Decision, String) {
+    if !auto_active {
+        return (Decision::None, "otomatisasi mati (Mode Manual)".into());
     }
-    // Maksimal satu perintah otomatis per cooldown, termasuk percobaan gagal.
-    let cooldown = Duration::from_secs(cfg.cooldown_secs as u64);
-    if [runtime.last_switch_at, runtime.last_attempt_at].iter().flatten().any(|t| t.elapsed() < cooldown) {
-        return Decision::None;
+    match mode {
+        RuleMode::Normal => {
+            if override_is_active(runtime) {
+                return (Decision::None, "Tahan Manual masih aktif".into());
+            }
+            if in_backoff(runtime) {
+                return (Decision::None, "jeda sebentar setelah perintah gagal".into());
+            }
+            // Maksimal satu perintah otomatis per cooldown, termasuk percobaan gagal.
+            let cooldown = Duration::from_secs(cfg.cooldown_secs as u64);
+            if let Some(t) = last_command_at(runtime).filter(|t| t.elapsed() < cooldown) {
+                let left = cooldown.saturating_sub(t.elapsed()).as_secs();
+                return (Decision::None, format!("cooldown, {left} detik lagi"));
+            }
+        }
+        RuleMode::Simulated { user_action } => {
+            if !user_action && in_backoff(runtime) {
+                return (Decision::None, "jeda sebentar setelah perintah gagal".into());
+            }
+            if last_command_at(runtime).is_some_and(|t| t.elapsed() < SIM_MIN_GAP) {
+                return (Decision::None, "jeda minimal 2 detik antar perintah".into());
+            }
+        }
     }
+    let (min, max, p) = (cfg.min_limit, cfg.max_limit, battery_percent);
     // Status belum diketahui → tetap kirim perintah (aman, idempoten).
-    if battery_percent <= cfg.min_limit && runtime.plug_on != Some(true) {
-        Decision::TurnOn
-    } else if battery_percent >= cfg.max_limit && runtime.plug_on != Some(false) {
-        Decision::TurnOff
+    if p <= min {
+        if runtime.plug_on == Some(true) {
+            (Decision::None, format!("baterai {p}% ≤ batas ON {min}%, plug sudah ON"))
+        } else {
+            (Decision::TurnOn, format!("baterai {p}% ≤ batas ON {min}%"))
+        }
+    } else if p >= max {
+        if runtime.plug_on == Some(false) {
+            (Decision::None, format!("baterai {p}% ≥ batas OFF {max}%, plug sudah OFF"))
+        } else {
+            (Decision::TurnOff, format!("baterai {p}% ≥ batas OFF {max}%"))
+        }
     } else {
-        Decision::None
+        (Decision::None, format!("baterai {p}% di antara batas ON {min}% dan OFF {max}%"))
     }
+}
+
+/// Evaluasi aturan baterai asli, dipanggil tiap tick oleh background loop.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn evaluate_battery_rule(cfg: &AppConfig, runtime: &DeviceRuntime, battery_percent: u8, auto_active: bool) -> Decision {
+    explain_battery_rule(cfg, runtime, battery_percent, auto_active, RuleMode::Normal).0
 }
 
 /// Apakah label hari jadwal berlaku untuk `weekday`.
@@ -181,4 +239,31 @@ mod tests {
         assert_eq!(evaluate_schedule(&c, "d", "13:00", Weekday::Sat, 50), Decision::None);
         assert_eq!(evaluate_schedule(&c, "d", "13:00", Weekday::Tue, 90), Decision::None);
     }
+
+    #[test]
+    fn simulation_skips_cooldown_and_manual_hold_but_keeps_2s_gap() {
+        let c = AppConfig { cooldown_secs: 600, ..cfg() };
+        let sim = RuleMode::Simulated { user_action: true };
+        let mut rt = DeviceRuntime {
+            last_switch_at: Instant::now().checked_sub(Duration::from_secs(5)),
+            manual_override_until: Some(Instant::now() + Duration::from_secs(600)),
+            ..Default::default()
+        };
+        assert_eq!(evaluate_battery_rule(&c, &rt, 10, true), Decision::None);
+        assert_eq!(explain_battery_rule(&c, &rt, 10, true, sim).0, Decision::TurnOn);
+        rt.last_attempt_at = Some(Instant::now());
+        let (d, why) = explain_battery_rule(&c, &rt, 10, true, sim);
+        assert_eq!(d, Decision::None);
+        assert!(why.contains("2 detik"));
+    }
+
+    #[test]
+    fn explain_gives_reason_between_limits() {
+        let (d, why) = explain_battery_rule(&cfg(), &DeviceRuntime::default(), 50, true, RuleMode::Normal);
+        assert_eq!(d, Decision::None);
+        assert!(why.contains("di antara"));
+        let (_, why) = explain_battery_rule(&cfg(), &DeviceRuntime::default(), 50, false, RuleMode::Normal);
+        assert!(why.contains("otomatisasi mati"));
+    }
+
 }

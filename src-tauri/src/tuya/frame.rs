@@ -116,7 +116,10 @@ pub fn split_payload(payload: &[u8]) -> (Option<u32>, Vec<u8>) {
     } else {
         (None, payload)
     };
-    let rest = if rest.len() >= 15 && rest[0] == b'3' && rest[1] == b'.' && rest[3..15].iter().all(|&b| b == 0) {
+    // Header versi: "3.x" + 12 byte. Isi 12 byte itu TIDAK selalu nol: plug
+    // asli menaruh nomor urut di sana (mis. 000000000000b2e900000001), jadi
+    // cukup kenali "3.<digit>" lalu buang tepat 15 byte.
+    let rest = if rest.len() >= 15 && rest[0] == b'3' && rest[1] == b'.' && rest[2].is_ascii_digit() {
         &rest[15..]
     } else {
         rest
@@ -325,6 +328,39 @@ mod tests {
         let f = r.next_frame().unwrap().unwrap();
         assert_eq!((f.seq, f.cmd, f.retcode, f.body.len()), (0, CMD_STATUS, Some(0), 64));
         assert_eq!(f.raw, pkt);
+    }
+
+    /// Regresi v0.2.0: frame STATUS asli dari plug (192.168.1.11). 12 byte
+    /// setelah "3.3" berisi nomor urut, bukan nol. Dulu header tidak dibuang,
+    /// body jadi 63 byte (bukan kelipatan 16) dan dilaporkan "Local Key salah".
+    #[test]
+    fn real_status_header_with_nonzero_sequence_bytes() {
+        let pkt = hex_to_bytes(
+            "000055aa00000000000000080000004b00000000332e33000000000000b2e900000001\
+             e49a958c93af178df263fbcd1dab861f2119c3b34eeb0178f0bbc05d8bf9625b0c33036bfb7e2c7b35fe5a1bb37672d22025875f0000aa55",
+        );
+        let mut r = FrameReader::new();
+        r.push(&pkt);
+        let f = r.next_frame().unwrap().expect("CRC frame asli harus valid");
+        assert_eq!((f.seq, f.cmd, f.retcode), (0, CMD_STATUS, Some(0)));
+        assert_eq!(f.body.len(), 48, "header 15 byte harus dibuang utuh");
+        assert_eq!(hex(&f.body[..4]), "e49a958c");
+    }
+
+    #[test]
+    fn version_header_is_stripped_whatever_its_padding() {
+        let mut p = vec![0, 0, 0, 0];
+        p.extend_from_slice(b"3.3");
+        p.extend_from_slice(&[0xAB; 12]);
+        p.extend_from_slice(&[7u8; 32]);
+        let (rc, body) = split_payload(&p);
+        assert_eq!(rc, Some(0));
+        assert_eq!(body, vec![7u8; 32]);
+    }
+
+    fn hex_to_bytes(s: &str) -> Vec<u8> {
+        let s: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
     #[test]

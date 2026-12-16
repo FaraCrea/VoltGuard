@@ -6,6 +6,8 @@ pub struct BatteryStatus {
     pub is_charging: bool,
     pub ac_online: bool,
     pub estimated_minutes_remaining: Option<u32>,
+    /// `true` kalau nilai ini dari slider simulasi di tab Diagnostik.
+    pub simulated: bool,
 }
 
 #[cfg(windows)]
@@ -38,6 +40,7 @@ pub fn read_battery_status() -> Option<BatteryStatus> {
         is_charging,
         ac_online,
         estimated_minutes_remaining,
+        simulated: false,
     })
 }
 

@@ -126,7 +126,11 @@ fn reply_frame(seq: u32, cmd: u32, json_body: Option<&Value>, with_header: bool,
     let mut payload = 0u32.to_be_bytes().to_vec();
     if let Some(v) = json_body {
         if with_header {
-            payload.extend_from_slice(&frame::version_header("3.3"));
+            // Seperti plug asli: 12 byte setelah "3.3" berisi nomor urut, bukan nol.
+            let mut h = frame::version_header("3.3");
+            h[9..11].copy_from_slice(&[0xb2, 0xe9]);
+            h[11..15].copy_from_slice(&seq.max(1).to_be_bytes());
+            payload.extend_from_slice(&h);
         }
         payload.extend_from_slice(&aes_ecb_encrypt(key, v.to_string().as_bytes()));
     }
